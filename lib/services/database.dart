@@ -883,11 +883,15 @@ class DatabaseService {
         'SELECT COUNT(*) FROM (${items.$1}) AS reading_items ${where.$1}', [...items.$2, ...where.$2])) ?? 0;
   }
 
-  Future<({int total, int favorites})> getBookItemCounts(String bookId,
-      {String query = ''}) async {
+  Future<({int total, int favorites})> getBookItemCounts(
+    String bookId, {
+    String query = '',
+    ReadingFilter filter = ReadingFilter.all,
+    String? tag,
+  }) async {
     final db = await database;
     final items = _readingSource(query);
-    final where = _readingFilter(query, ReadingFilter.all, bookId);
+    final where = _readingFilter(query, filter, bookId, tag: tag);
     final rows = await db.rawQuery(
       'SELECT COUNT(*) AS total, COALESCE(SUM(is_fav), 0) AS favorites '
       'FROM (${items.$1}) AS reading_items ${where.$1}',
@@ -899,9 +903,15 @@ class DatabaseService {
     );
   }
 
-  Future<List<String>> getReadingTags() async {
-    final rows = await (await database).query('reading_tags', distinct: true,
-        columns: ['tag'], orderBy: 'tag COLLATE NOCASE, tag');
+  Future<List<String>> getReadingTags({String? bookId}) async {
+    final rows = await (await database).query(
+      'reading_tags',
+      distinct: true,
+      columns: ['tag'],
+      where: bookId == null ? null : 'book_id = ?',
+      whereArgs: bookId == null ? null : [bookId],
+      orderBy: 'tag COLLATE NOCASE, tag',
+    );
     return rows.map((row) => row['tag'] as String).toList();
   }
 

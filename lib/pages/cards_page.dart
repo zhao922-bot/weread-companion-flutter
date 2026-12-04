@@ -11,6 +11,7 @@ import '../services/ai_service.dart';
 import '../services/config.dart';
 import '../services/database.dart';
 import '../services/export_service.dart';
+import '../services/file_action_service.dart';
 import '../services/card_image_renderer.dart';
 import '../services/sync_service.dart';
 import '../widgets/account_session_guard.dart';
@@ -51,12 +52,13 @@ void _noopExport(bool _) {}
 Future<void> showQuoteCardSheet(
   BuildContext context,
   Bookmark bookmark, {
+  DatabaseService? database,
   CardImageRenderer renderer = const CardImageRenderer(),
   AIService Function(AppConfig)? aiServiceFactory,
 }) async {
-  final DatabaseService database;
+  final DatabaseService db;
   try {
-    database = DatabaseService.instance;
+    db = database ?? DatabaseService.instance;
   } on StateError {
     return;
   }
@@ -68,7 +70,7 @@ Future<void> showQuoteCardSheet(
       backgroundColor: Colors.transparent,
       builder: (_) => _QuoteCardSheet(
         bookmark: bookmark,
-        database: database,
+        database: db,
         scope: scope,
         renderer: renderer,
         aiServiceFactory: aiServiceFactory,
@@ -865,8 +867,8 @@ class _CardPreviewState extends State<_CardPreview> {
     _routeCurrent = current;
   }
 
-  /// 将卡片渲染为图片并分享
-  Future<void> _exportAsImage() async {
+  /// 将卡片渲染为图片并分享或保存到本地
+  Future<void> _exportAsImage({bool saveToFile = false}) async {
     if (!mounted || _exporting || !widget.scope.active) return;
     final route = ModalRoute.of(context);
     if (route?.isCurrent == false) return;
@@ -887,7 +889,9 @@ class _CardPreviewState extends State<_CardPreview> {
     setState(() => _exporting = true);
     onExportChanged(true);
     final files = <XFile>[];
+    final pageBytes = <List<int>>[];
     var shared = false;
+    List<String>? savedPaths;
     Object? failure;
     try {
       final boundary = widget.renderer.findBoundary(_cardKey);
@@ -903,14 +907,18 @@ class _CardPreviewState extends State<_CardPreview> {
           throw StateError('布局已变化，请勿在导出时旋转屏幕，请重试');
         }
       }
-      await ExportService.retryFailedCardExports();
-      if (!isCurrent()) return;
-      final tempDir = await getTemporaryDirectory();
-      if (!isCurrent()) return;
+      Directory? tempDir;
+      String? id;
       final stamp = DateTime.now().millisecondsSinceEpoch;
-      final random = math.Random.secure();
-      final id = List.generate(16, (_) => random.nextInt(256)
-          .toRadixString(16).padLeft(2, '0')).join();
+      if (!saveToFile) {
+        await ExportService.retryFailedCardExports();
+        if (!isCurrent()) return;
+        tempDir = await getTemporaryDirectory();
+        if (!isCurrent()) return;
+        final random = math.Random.secure();
+        id = List.generate(16, (_) => random.nextInt(256)
+            .toRadixString(16).padLeft(2, '0')).join();
+      }
       // Render one bounded region at a time, never allocate a full long image.
       const pageHeight = 1600.0;
       for (var top = 0.0; top < size.height; top += pageHeight) {
@@ -932,23 +940,36 @@ class _CardPreviewState extends State<_CardPreview> {
           if (!isCurrent()) return;
           if (bytes == null) throw StateError('图片编码失败');
           checkLayout();
-          final file = File('${tempDir.path}/weread_card_${stamp}_${id}_${files.length + 1}.png');
-          files.add(XFile(file.path));
-          await file.writeAsBytes(bytes.buffer.asUint8List(
-              bytes.offsetInBytes, bytes.lengthInBytes));
+          final encoded = bytes.buffer.asUint8List(
+              bytes.offsetInBytes, bytes.lengthInBytes);
+          if (saveToFile) {
+            pageBytes.add(encoded);
+          } else {
+            final file = File('${tempDir!.path}/weread_card_${stamp}_${id}_${files.length + 1}.png');
+            files.add(XFile(file.path));
+            await file.writeAsBytes(encoded);
+          }
         } finally {
           image.dispose();
         }
       }
       if (!isCurrent()) return;
       checkLayout();
-      await Share.shareXFiles(
-        files,
-        text: '「${snapshot.markText}」—— ${snapshot.bookTitle}',
-      );
-      // The native share cannot be revoked once opened. Keep its files until
-      // it completes, then clean them if this page/session was cancelled.
-      shared = isCurrent();
+      if (saveToFile) {
+        savedPaths = await FileActionService.savePngFiles(
+          'weread_card_$stamp.png',
+          pageBytes,
+        );
+        shared = true;
+      } else {
+        await Share.shareXFiles(
+          files,
+          text: '「${snapshot.markText}」—— ${snapshot.bookTitle}',
+        );
+        // The native share cannot be revoked once opened. Keep its files until
+        // it completes, then clean them if this page/session was cancelled.
+        shared = isCurrent();
+      }
     } catch (e) {
       failure = e;
     } finally {
@@ -968,10 +989,28 @@ class _CardPreviewState extends State<_CardPreview> {
           _exportFontSize = null;
         });
       }
-      if (mounted && failure != null && isCurrent()) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('导出失败: $failure'), backgroundColor: ReadAmberColors.error),
-        );
+      if (mounted && isCurrent()) {
+        if (failure != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('导出失败: $failure'), backgroundColor: ReadAmberColors.error),
+          );
+        } else if (savedPaths != null) {
+          final paths = savedPaths;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                paths.length == 1
+                    ? '卡片已保存到本地'
+                    : '已保存 ${paths.length} 张卡片到本地',
+              ),
+              action: SnackBarAction(
+                label: '打开文件夹',
+                onPressed: () =>
+                    FileActionService.openContainingDirectory(paths.first),
+              ),
+            ),
+          );
+        }
       }
       onExportChanged(false);
     }
@@ -1169,6 +1208,14 @@ class _CardPreviewState extends State<_CardPreview> {
                 onPressed: _canUseBookTitle ? _editBookTitle : null,
               ),
               IconButton(
+                tooltip: '保存到本地',
+                icon: const Icon(Icons.save_alt_rounded, size: 18),
+                visualDensity: VisualDensity.compact,
+                onPressed: _canUseBookTitle
+                    ? () => _exportAsImage(saveToFile: true)
+                    : null,
+              ),
+              IconButton(
                 tooltip: 'AI 金句解读',
                 icon: const Icon(Icons.auto_awesome_outlined, size: 18),
                 visualDensity: VisualDensity.compact,
@@ -1263,35 +1310,37 @@ class _QuoteCardSheet extends StatelessWidget {
       maxChildSize: 0.95,
       minChildSize: 0.4,
       builder: (context, scrollController) {
-        return Container(
-          decoration: BoxDecoration(
-            color: ReadAmberPalette.of(context).surface,
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
-          ),
-          child: Column(
-            children: [
-              Container(
-                margin: const EdgeInsets.only(top: 12),
-                width: 36,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: ReadAmberPalette.of(context).outline,
-                  borderRadius: BorderRadius.circular(2),
-                ),
+        return ClipRRect(
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          child: ScaffoldMessenger(
+            child: Scaffold(
+              backgroundColor: ReadAmberPalette.of(context).surface,
+              body: Column(
+                children: [
+                  Container(
+                    margin: const EdgeInsets.only(top: 12),
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: ReadAmberPalette.of(context).outline,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  Expanded(
+                    child: _CardPreview(
+                      key: ValueKey((bookmark.bookId, bookmark.bookmarkId)),
+                      bookmark: bookmark,
+                      database: database,
+                      scope: scope,
+                      scrollController: scrollController,
+                      renderer: renderer,
+                      aiServiceFactory: aiServiceFactory,
+                      onExportChanged: onExportChanged,
+                    ),
+                  ),
+                ],
               ),
-              Expanded(
-                child: _CardPreview(
-                  key: ValueKey((bookmark.bookId, bookmark.bookmarkId)),
-                  bookmark: bookmark,
-                  database: database,
-                  scope: scope,
-                  scrollController: scrollController,
-                  renderer: renderer,
-                  aiServiceFactory: aiServiceFactory,
-                  onExportChanged: onExportChanged,
-                ),
-              ),
-            ],
+            ),
           ),
         );
       },

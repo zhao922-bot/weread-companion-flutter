@@ -3,17 +3,24 @@ import '../services/database.dart';
 import 'account_session_guard.dart';
 
 class ReadingTagPicker extends StatefulWidget {
-  const ReadingTagPicker({super.key, required this.database, this.selectedTag});
+  const ReadingTagPicker({
+    super.key,
+    required this.database,
+    this.selectedTag,
+    this.bookId,
+  });
 
   final DatabaseService database;
   final String? selectedTag;
+  final String? bookId;
 
   @override
   State<ReadingTagPicker> createState() => _ReadingTagPickerState();
 }
 
 class _ReadingTagPickerState extends State<ReadingTagPicker> {
-  late Future<List<String>> _tags = widget.database.getReadingTags();
+  late Future<List<String>> _tags =
+      widget.database.getReadingTags(bookId: widget.bookId);
 
   @override
   Widget build(BuildContext context) => AccountSessionGuard(
@@ -46,7 +53,8 @@ class _ReadingTagPickerState extends State<ReadingTagPicker> {
                     if (snapshot.hasError) {
                       return TextButton(
                         onPressed: () => setState(() {
-                          _tags = widget.database.getReadingTags();
+                          _tags = widget.database
+                              .getReadingTags(bookId: widget.bookId);
                         }),
                         child: const Text('标签加载失败，点击重试'),
                       );

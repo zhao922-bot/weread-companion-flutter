@@ -4,7 +4,9 @@ import 'package:weread_companion/theme/readamber_theme.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 import 'ai_summary_page.dart';
+import 'cards_page.dart';
 import '../models/book.dart';
+import '../models/bookmark.dart';
 import '../services/database.dart';
 import '../services/export_service.dart';
 import '../providers/notes_provider.dart';
@@ -12,6 +14,8 @@ import '../services/sync_service.dart';
 import '../utils/date_format.dart';
 import '../widgets/account_session_guard.dart';
 import '../widgets/book_cover.dart';
+import '../widgets/readamber_chip.dart';
+import '../widgets/reading_tag_widgets.dart';
 
 /// 书籍详情页
 /// 展示书籍信息、进度、划线和笔记（真实数据）
@@ -52,6 +56,8 @@ class _BookDetailPageState extends State<BookDetailPage> {
   bool _groupByChapter = false;
   bool _searching = false;
   String _searchQuery = '';
+  ReadingFilter _filter = ReadingFilter.all;
+  String? _selectedTag;
   Timer? _searchTimer;
   final TextEditingController _searchController = TextEditingController();
   final Set<String> _expanded = {};
@@ -157,6 +163,8 @@ class _BookDetailPageState extends State<BookDetailPage> {
     final request = ++_loadRequest;
     final favoriteRevision = _favoriteRevision;
     final query = _searchQuery;
+    final filter = _filter;
+    final tag = _selectedTag;
     final after = reload || _allItems.isEmpty ? null : _allItems.last;
     setState(() {
       _loading = true;
@@ -167,8 +175,12 @@ class _BookDetailPageState extends State<BookDetailPage> {
       var total = _totalCount;
       var favorites = _favoriteCount;
       if (reload) {
-        final counts =
-            await db.getBookItemCounts(widget.book.bookId, query: query);
+        final counts = await db.getBookItemCounts(
+          widget.book.bookId,
+          query: query,
+          filter: filter,
+          tag: tag,
+        );
         total = counts.total;
         favorites = counts.favorites;
       }
@@ -176,6 +188,8 @@ class _BookDetailPageState extends State<BookDetailPage> {
       final rows = await db.getReadingItems(
         bookId: widget.book.bookId,
         query: query,
+        filter: filter,
+        tag: tag,
         limit: limit,
         after: after,
       );
@@ -275,7 +289,12 @@ class _BookDetailPageState extends State<BookDetailPage> {
     try {
       // 数据库筛选最新非空条目，最多读取 30 条，不受详情分页影响。
       final db = _database;
-      final rows = await db.getSummaryItems(bookId: widget.book.bookId);
+      final rows = await db.getSummaryItems(
+        bookId: widget.book.bookId,
+        query: _searchQuery,
+        filter: _filter,
+        tag: _selectedTag,
+      );
       if (!mounted || !db.isActive) return;
       final notes = rows
           .map((m) => NoteItem.fromRow(m, fallbackBookTitle: widget.book.title))
@@ -331,6 +350,9 @@ class _BookDetailPageState extends State<BookDetailPage> {
     try {
       await ExportService.exportAndShare(
         bookId: widget.book.bookId,
+        query: _searchQuery,
+        filter: _filter,
+        tag: _selectedTag,
         obsidianFrontmatter: true,
       );
       if (mounted && _database.isActive) {
@@ -348,6 +370,62 @@ class _BookDetailPageState extends State<BookDetailPage> {
       if (mounted) setState(() => _exportingBook = false);
     }
   }
+
+  void _setFilter(ReadingFilter filter) {
+    if (_filter == filter) return;
+    setState(() => _filter = filter);
+    _loadPage(reset: true);
+  }
+
+  Future<void> _pickTagFilter() async {
+    final selected = await showModalBottomSheet<({String? tag})>(
+      context: context,
+      builder: (_) => ReadingTagPicker(
+        database: _database,
+        bookId: widget.book.bookId,
+        selectedTag: _selectedTag,
+      ),
+    );
+    if (selected != null && mounted && _database.isActive) {
+      setState(() => _selectedTag = selected.tag);
+      await _loadPage(reset: true);
+    }
+  }
+
+  Future<void> _editTags(NoteItem note) async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => ReadingTagsEditor(
+        database: _database,
+        tags: note.tags,
+        onSave: (tags) async {
+          await _database.setReadingTags(note, tags);
+          if (_database.isActive) {
+            SyncService.changes.publish(
+              _database,
+              kind: SyncChangeKind.items,
+              bookIds: {note.bookId},
+            );
+          }
+        },
+      ),
+    );
+  }
+
+  Future<void> _openQuoteCard(NoteItem note) => showQuoteCardSheet(
+        context,
+        Bookmark(
+          bookmarkId: note.id,
+          bookId: note.bookId,
+          bookTitle: widget.book.title,
+          bookAuthor: widget.book.author,
+          markText: note.content,
+          chapterTitle: note.chapterTitle,
+          createdAt: note.createdAt,
+          isFav: note.isFav,
+        ),
+        database: _database,
+      );
 
   Future<void> _syncSingleBook() async {
     setState(() => _syncingBook = true);
@@ -439,17 +517,17 @@ class _BookDetailPageState extends State<BookDetailPage> {
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
                 SliverPadding(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
                   sliver: SliverToBoxAdapter(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         _buildBookHeader(context, isNarrow),
-                        const SizedBox(height: 20),
+                        const SizedBox(height: 12),
                         _buildStatsSection(context),
-                        const SizedBox(height: 20),
+                        const SizedBox(height: 12),
                         _buildProgressSection(context),
-                        const SizedBox(height: 20),
+                        const SizedBox(height: 12),
                         _buildNotesSection(context),
                       ],
                     ),
@@ -491,8 +569,11 @@ class _BookDetailPageState extends State<BookDetailPage> {
       return const Center(child: CircularProgressIndicator());
     }
     if (_allItems.isEmpty) {
+      final hasFilter = _searchQuery.isNotEmpty ||
+          _filter != ReadingFilter.all ||
+          _selectedTag != null;
       return Center(
-          child: Text(_searchQuery.isEmpty ? '暂无划线和笔记' : '没有匹配的书内记录'));
+          child: Text(hasFilter ? '没有匹配的书内记录' : '暂无划线和笔记'));
     }
     if (_allItems.length < _totalCount) {
       return TextButton(
@@ -503,7 +584,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
 
   Widget _buildBookHeader(BuildContext context, bool isNarrow) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: ReadAmberPalette.of(context).surface,
         borderRadius: BorderRadius.circular(16),
@@ -636,7 +717,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
 
   Widget _buildStatsSection(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       decoration: BoxDecoration(
         color: ReadAmberPalette.of(context).surface,
         borderRadius: BorderRadius.circular(16),
@@ -693,7 +774,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
   Widget _buildProgressSection(BuildContext context) {
     final progress = widget.book.progress / 100.0;
     return Container(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       decoration: BoxDecoration(
         color: ReadAmberPalette.of(context).surface,
         borderRadius: BorderRadius.circular(16),
@@ -722,7 +803,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
           ClipRRect(
             borderRadius: BorderRadius.circular(6),
             child: LinearProgressIndicator(
@@ -780,7 +861,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
             child: Row(
               children: [
                 Icon(Icons.note_alt_outlined,
@@ -862,8 +943,34 @@ class _BookDetailPageState extends State<BookDetailPage> {
                 ),
               ),
             ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                ReadAmberChip(
+                  label: '全部',
+                  selected: _filter == ReadingFilter.all,
+                  onTap: () => _setFilter(ReadingFilter.all),
+                ),
+                ReadAmberChip(
+                  label: '仅收藏',
+                  icon: Icons.star_outline_rounded,
+                  selected: _filter == ReadingFilter.favorites,
+                  onTap: () => _setFilter(ReadingFilter.favorites),
+                ),
+                ReadAmberChip(
+                  label: _selectedTag == null ? '按标签筛选' : '标签：$_selectedTag',
+                  icon: Icons.label_outline,
+                  selected: _selectedTag != null,
+                  onTap: _pickTagFilter,
+                ),
+              ],
+            ),
+          ),
           const Divider(height: 1, indent: 16, endIndent: 16),
-          const SizedBox(height: 8),
+          const SizedBox(height: 4),
         ],
       ),
     );
@@ -949,35 +1056,89 @@ class _BookDetailPageState extends State<BookDetailPage> {
               overflow: expanded ? TextOverflow.visible : TextOverflow.ellipsis,
             ),
           ),
-          Row(children: [
-            TextButton(
-                key: ValueKey('expand-$key'),
-                onPressed: () => setState(() {
-                      if (expanded) {
-                        _expanded.remove(key);
-                      } else {
-                        _expanded.add(key);
-                      }
-                    }),
-                child: Text(expanded ? '收起' : '展开全文')),
-            const Spacer(),
-            IconButton(
-                key: ValueKey('copy-$key'),
-                tooltip: '复制笔记',
-                icon: const Icon(Icons.copy, size: 20),
-                onPressed: () => _copyNote(bookmark)),
-            IconButton(
-                key: ValueKey('favorite-$key'),
-                tooltip: bookmark.isFav ? '取消收藏' : '收藏笔记',
-                icon: Icon(
-                    bookmark.isFav
-                        ? Icons.star_rounded
-                        : Icons.star_border_rounded,
-                    color: bookmark.isFav ? ReadAmberPalette.of(context).amberText : ReadAmberPalette.of(context).muted),
-                onPressed: _savingFavorites.contains(key)
-                    ? null
-                    : () => _toggleFavorite(bookmark)),
-          ]),
+          if (bookmark.tags.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final tag in bookmark.tags)
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: ReadAmberPalette.of(context).surfaceMuted,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '#$tag',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: ReadAmberPalette.of(context).muted,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                TextButton(
+                    key: ValueKey('expand-$key'),
+                    onPressed: () => setState(() {
+                          if (expanded) {
+                            _expanded.remove(key);
+                          } else {
+                            _expanded.add(key);
+                          }
+                        }),
+                    child: Text(expanded ? '收起' : '展开全文')),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                        key: ValueKey('tags-$key'),
+                        tooltip: '编辑标签',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.label_outline, size: 18),
+                        onPressed: () => _editTags(bookmark)),
+                    IconButton(
+                        key: ValueKey('card-$key'),
+                        tooltip: '做成金句卡片',
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(Icons.style_outlined,
+                            size: 18,
+                            color: ReadAmberPalette.of(context).amberText),
+                        onPressed: () => _openQuoteCard(bookmark)),
+                    IconButton(
+                        key: ValueKey('copy-$key'),
+                        tooltip: '复制笔记',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.copy, size: 20),
+                        onPressed: () => _copyNote(bookmark)),
+                    IconButton(
+                        key: ValueKey('favorite-$key'),
+                        tooltip: bookmark.isFav ? '取消收藏' : '收藏笔记',
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                            bookmark.isFav
+                                ? Icons.star_rounded
+                                : Icons.star_border_rounded,
+                            color: bookmark.isFav
+                                ? ReadAmberPalette.of(context).amberText
+                                : ReadAmberPalette.of(context).muted),
+                        onPressed: _savingFavorites.contains(key)
+                            ? null
+                            : () => _toggleFavorite(bookmark)),
+                  ],
+                ),
+              ],
+            ),
+          ),
           const SizedBox(height: 12),
           Divider(height: 1, color: ReadAmberPalette.of(context).surfaceMuted),
         ],

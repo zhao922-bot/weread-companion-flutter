@@ -46,16 +46,17 @@ class _AboutSettingsSectionState extends State<AboutSettingsSection> {
     final updateService = widget.updateService;
     return Column(children: [
       SettingsSection(title: '使用帮助', children: [
-        _help(Icons.cookie_outlined, '导入 Cookie',
-            '在电脑浏览器登录 weread.qq.com 后，F12 → Console 执行 copy(document.cookie)，粘贴到 App'),
+        _help(Icons.qr_code_scanner_rounded, '登录账号',
+            '推荐在登录页直接微信扫码登录，也可展开高级选项粘贴浏览器 Cookie 登录'),
         const Divider(height: 1, indent: 52),
-        _help(Icons.sync_rounded, '同步书架', '导入 Cookie 后，在书架页下拉刷新即可同步所有书籍、划线和笔记'),
+        _help(Icons.sync_rounded, '同步书架',
+            '在书架页下拉或点击刷新同步书架与笔记，同步后与微信读书书架保持一致并汇报变更明细'),
         const Divider(height: 1, indent: 52),
-        _help(Icons.auto_awesome_rounded, 'AI 摘要',
-            '在设置中配置 AI API Key 后，笔记页右上角可使用 AI 摘要功能'),
+        _help(Icons.style_outlined, '标签、回顾与卡片',
+            '可为划线与笔记添加多标签、使用每日回顾复习，或在书籍详情与卡片页生成自定义书名的金句卡片'),
         const Divider(height: 1, indent: 52),
-        _help(Icons.ios_share_rounded, '导出笔记',
-            '笔记页右上角可导出所有笔记为 Markdown 文件并通过系统分享'),
+        _help(Icons.folder_copy_outlined, '导出与备份',
+            '笔记与书籍详情页按当前筛选导出 Markdown；设置中支持按书导出到 Obsidian 目录及本地 JSON 备份恢复'),
       ]),
       const SizedBox(height: 24),
       SettingsSection(title: '关于', children: [

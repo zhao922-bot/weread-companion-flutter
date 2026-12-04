@@ -327,14 +327,20 @@ class _NotesPageState extends State<NotesPage> {
     }
   }
 
-  /// 导出笔记
+  /// 导出笔记（遵循当前搜索、书籍、类型与标签筛选条件）
   Future<void> _exportNotes(BuildContext context) async {
     if (!mounted || _exporting) return;
+    final provider = context.read<NotesProvider>();
     setState(() => _exporting = true);
     DatabaseService? owner;
     try {
       owner = DatabaseService.instance;
-      await ExportService.exportAndShare();
+      await ExportService.exportAndShare(
+        bookId: provider.selectedBookId,
+        query: _searchQuery,
+        filter: provider.filter,
+        tag: provider.selectedTag,
+      );
       if (context.mounted && owner.isActive) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(

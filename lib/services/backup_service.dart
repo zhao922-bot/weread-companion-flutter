@@ -5,6 +5,7 @@ import 'package:share_plus/share_plus.dart';
 import '../models/ai_summary.dart';
 import '../utils/date_format.dart';
 import 'database.dart';
+import 'file_action_service.dart';
 import 'sync_service.dart';
 
 class BackupRestoreResult {
@@ -63,6 +64,19 @@ abstract final class BackupService {
     final path = await exportBackupFile(database: db);
     db.requireActive();
     await Share.shareXFiles([XFile(path)], text: '阅珀 ReadAmber 完整数据备份');
+  }
+
+  /// 将完整 JSON 备份直接另存为用户选择的本地文件路径；取消返回 null。
+  static Future<String?> saveBackupToFile({DatabaseService? database}) async {
+    final db = database ?? DatabaseService.instance;
+    final payload = await buildBackupJson(db);
+    final stamp = ReadAmberDateFormat.formatFileStamp(DateTime.now());
+    final savedPath = await FileActionService.saveJsonFile(
+      'readamber_backup_$stamp.json',
+      payload,
+    );
+    db.requireActive();
+    return savedPath;
   }
 
   static Future<BackupRestoreResult> restoreFromJson(

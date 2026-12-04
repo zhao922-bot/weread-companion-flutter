@@ -5,10 +5,27 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
+import '../models/note_item.dart';
 import '../utils/date_format.dart';
 import 'database.dart';
 import 'export_snapshot.dart';
 import 'export_writer.dart';
+
+List<String> _decodeExportTags(Object? raw) {
+  if (raw is! String || raw.isEmpty) return const [];
+  return (jsonDecode(raw) as List).cast<String>()..sort();
+}
+
+String _formatInlineTags(Object? raw) {
+  final tags = _decodeExportTags(raw);
+  if (tags.isEmpty) return '';
+  return ' ${tags.map((t) => '#${t.replaceAll(RegExp(r'\s+'), '_')}').join(' ')}';
+}
+
+String _formatEntryLine(Map<String, Object?> row) {
+  final inlineTags = _formatInlineTags(row['tags']);
+  return '- ${row['source'] == 'bookmark' ? '📝' : '💭'} ${row['content'] ?? ''}$inlineTags\n';
+}
 
 String _formatBatch(Map<String, dynamic> input) {
   final out = StringBuffer();
@@ -25,10 +42,41 @@ String _formatBatch(Map<String, dynamic> input) {
       chapter = ch;
       out.write('\n**$ch**\n\n');
     }
-    out.write(
-        '- ${row['source'] == 'bookmark' ? '📝' : '💭'} ${row['content'] ?? ''}\n');
+    out.write(_formatEntryLine(row));
   }
   return jsonEncode({'text': out.toString(), 'chapter': chapter, 'book': book});
+}
+
+class _ExportGuard {
+  Object? failure;
+  StackTrace? failureStack;
+
+  void record(Object error, StackTrace stack) {
+    failure ??= error;
+    failureStack ??= stack;
+  }
+
+  Future<void> clean(Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (error, stack) {
+      record(error, stack);
+    }
+  }
+}
+
+class VaultExportResult {
+  final int books;
+  final int entries;
+  final String directoryPath;
+
+  const VaultExportResult({
+    required this.books,
+    required this.entries,
+    required this.directoryPath,
+  });
+
+  String get summary => '已按书导出 $books 本书（共 $entries 条）';
 }
 
 class ExportService {
@@ -123,8 +171,46 @@ class ExportService {
     if (failure != null) Error.throwWithStackTrace(failure!, failureStack!);
   }
 
+  static String _escapeYaml(String value) => value.replaceAll('"', '\\"');
+
+  static void _writeObsidianFrontmatter(
+    ExportWriter sink,
+    String formattedTime, {
+    String? title,
+    String author = '',
+    int progress = 0,
+    Iterable<String> extraTags = const [],
+  }) {
+    sink.write('---\n');
+    sink.write('source: ReadAmber\n');
+    sink.write('exported_at: "$formattedTime"\n');
+    if (title != null) {
+      sink.write('title: "${_escapeYaml(title)}"\n');
+      sink.write('author: "${_escapeYaml(author)}"\n');
+      sink.write('progress: $progress%\n');
+    }
+    final tags = <String>{'weread', 'reading-notes', ...extraTags};
+    sink.write('tags:\n');
+    for (final tag in tags) {
+      sink.write('  - "${_escapeYaml(tag)}"\n');
+    }
+    sink.write('---\n\n');
+  }
+
+  static String _sanitizeFileName(String raw, String bookId) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]+'), '_')
+        .trim()
+        .replaceAll(RegExp(r'^\.+|\.+$'), '');
+    if (cleaned.isEmpty) return 'book_$bookId';
+    return String.fromCharCodes(cleaned.runes.take(80));
+  }
+
   static Future<String> exportToMarkdown({
     String? bookId,
+    String query = '',
+    ReadingFilter filter = ReadingFilter.all,
+    String? tag,
     bool obsidianFrontmatter = false,
   }) async {
     final db = DatabaseService.instance;
@@ -132,34 +218,33 @@ class ExportService {
     Directory? snapshotDirectory;
     ExportSnapshot? snapshot;
     File? output;
-    Object? failure;
-    StackTrace? failureStack;
-    void recordFailure(Object error, StackTrace stack) {
-      failure ??= error;
-      failureStack ??= stack;
-    }
-
-    Future<void> clean(Future<void> Function() action) async {
-      try {
-        await action();
-      } catch (error, stack) {
-        recordFailure(error, stack);
-      }
-    }
+    final guard = _ExportGuard();
 
     try {
       final temporary = await getTemporaryDirectory();
       db.requireActive();
       Map<String, dynamic>? bookMeta;
-      if (obsidianFrontmatter && bookId != null) {
-        bookMeta = await db.getBook(bookId);
+      List<String> extraTags = const [];
+      if (obsidianFrontmatter) {
+        if (bookId != null) {
+          bookMeta = await db.getBook(bookId);
+          db.requireActive();
+        }
+        extraTags = tag != null
+            ? [tag]
+            : await db.getReadingTags(bookId: bookId);
         db.requireActive();
       }
       snapshotDirectory =
           await temporary.createTemp('.weread-export-snapshot-');
       snapshot = await ExportSnapshot.capture(
-          db, p.join(snapshotDirectory.path, 'snapshot.db'),
-          bookId: bookId);
+        db,
+        p.join(snapshotDirectory.path, 'snapshot.db'),
+        bookId: bookId,
+        query: query,
+        filter: filter,
+        tag: tag,
+      );
       _snapshots.add(snapshot);
       db.requireActive();
       final now = DateTime.now();
@@ -179,15 +264,14 @@ class ExportService {
       try {
         final formattedTime = ReadAmberDateFormat.formatDateTime(now);
         if (obsidianFrontmatter) {
-          sink.write('---\n');
-          sink.write('source: ReadAmber\n');
-          sink.write('exported_at: "$formattedTime"\n');
-          if (bookMeta != null) {
-            sink.write('title: "${(bookMeta['title'] as String).replaceAll('"', '\\"')}"\n');
-            sink.write('author: "${(bookMeta['author'] as String).replaceAll('"', '\\"')}"\n');
-            sink.write('progress: ${bookMeta['progress']}%\n');
-          }
-          sink.write('tags:\n  - weread\n  - reading-notes\n---\n\n');
+          _writeObsidianFrontmatter(
+            sink,
+            formattedTime,
+            title: bookMeta?['title'] as String?,
+            author: bookMeta?['author'] as String? ?? '',
+            progress: bookMeta?['progress'] as int? ?? 0,
+            extraTags: extraTags,
+          );
         }
         sink.write('# 📚 微信读书笔记\n\n导出时间: $formattedTime\n');
         String? chapter;
@@ -213,50 +297,194 @@ class ExportService {
         await sink.flush();
         db.requireActive();
       } catch (error, stack) {
-        recordFailure(error, stack);
+        guard.record(error, stack);
       } finally {
-        await clean(sink.close);
+        await guard.clean(sink.close);
         _writers.remove(sink);
       }
-      if (failure != null) Error.throwWithStackTrace(failure!, failureStack!);
+      if (guard.failure != null) {
+        Error.throwWithStackTrace(guard.failure!, guard.failureStack!);
+      }
       db.requireActive();
       // Both files are on the same filesystem: publish only the complete file.
       await pending.rename(file.path);
       db.requireActive();
     } catch (error, stack) {
-      recordFailure(error, stack);
+      guard.record(error, stack);
     }
     // Cleanup can fail or yield to logout. Do not publish a success until all
     // resources are released and the owning session has been checked again.
-    await clean(() async {
+    await guard.clean(() async {
       await snapshot?.close();
       _snapshots.remove(snapshot);
     });
     if (staging != null) {
-      await clean(() => _deleteIfPresent(staging!, recursive: true));
+      await guard.clean(() => _deleteIfPresent(staging!, recursive: true));
     }
     if (snapshotDirectory != null) {
-      await clean(() => _deleteIfPresent(snapshotDirectory!, recursive: true));
+      await guard
+          .clean(() => _deleteIfPresent(snapshotDirectory!, recursive: true));
     }
     if (!db.isActive) {
-      recordFailure(StateError('账号会话已结束'), StackTrace.current);
+      guard.record(StateError('账号会话已结束'), StackTrace.current);
     }
-    if (failure != null) {
+    if (guard.failure != null) {
       // A rename may have completed before reporting an error. Roll back only
       // this task's unique output; cleanup failures must not hide its cause.
-      if (output != null) await clean(() => _deleteIfPresent(output!));
-      Error.throwWithStackTrace(failure!, failureStack!);
+      if (output != null) await guard.clean(() => _deleteIfPresent(output!));
+      Error.throwWithStackTrace(guard.failure!, guard.failureStack!);
     }
     return output!.path;
   }
 
+  /// 按书拆分导出为独立的 Obsidian Markdown 文件到指定目录（原子替换，带 YAML Frontmatter 与标签）。
+  static Future<VaultExportResult> exportBooksToDirectory(
+    String directoryPath, {
+    bool obsidianFrontmatter = true,
+    String query = '',
+    ReadingFilter filter = ReadingFilter.all,
+    String? tag,
+  }) async {
+    final db = DatabaseService.instance;
+    final targetDir = Directory(directoryPath);
+    Directory? staging;
+    Directory? snapshotDirectory;
+    ExportSnapshot? snapshot;
+    ExportWriter? activeWriter;
+    final guard = _ExportGuard();
+    var bookCount = 0;
+    var entryCount = 0;
+
+    try {
+      await targetDir.create(recursive: true);
+      final temporary = await getTemporaryDirectory();
+      db.requireActive();
+      snapshotDirectory =
+          await temporary.createTemp('.weread-export-snapshot-');
+      snapshot = await ExportSnapshot.capture(
+        db,
+        p.join(snapshotDirectory.path, 'snapshot.db'),
+        query: query,
+        filter: filter,
+        tag: tag,
+      );
+      _snapshots.add(snapshot);
+      db.requireActive();
+      staging = await targetDir.createTemp('.weread-export-');
+      final formattedTime = ReadAmberDateFormat.formatDateTime(DateTime.now());
+      final usedNames = <String>{};
+      int? currentBookPos;
+      File? pendingFile;
+      String? finalFilePath;
+      String? chapter;
+
+      Future<void> commitCurrentBook() async {
+        final writer = activeWriter;
+        if (writer == null) return;
+        await writer.flush();
+        await writer.close();
+        _writers.remove(writer);
+        activeWriter = null;
+        db.requireActive();
+        final destination = File(finalFilePath!);
+        await _deleteIfPresent(destination);
+        await pendingFile!.rename(destination.path);
+        bookCount++;
+      }
+
+      var after = 0;
+      while (true) {
+        db.requireActive();
+        final rows = await snapshot.readPage(after: after);
+        db.requireActive();
+        if (rows.isEmpty) break;
+        for (final row in rows) {
+          final pos = row['book_position'] as int;
+          if (pos != currentBookPos) {
+            await commitCurrentBook();
+            currentBookPos = pos;
+            chapter = null;
+            final bookId = row['book_id'] as String;
+            final rawTitle = row['title'] as String? ?? '';
+            final title =
+                rawTitle.trim().isNotEmpty ? rawTitle : 'book_$bookId';
+            final baseName = _sanitizeFileName(title, bookId);
+            final lower = baseName.toLowerCase();
+            final fileName =
+                usedNames.add(lower) ? '$baseName.md' : '${baseName}_$bookId.md';
+            finalFilePath = p.join(targetDir.path, fileName);
+            pendingFile = File(p.join(staging.path, 'book_$pos.md'));
+            final writer = ExportWriter(pendingFile.openWrite(encoding: utf8));
+            activeWriter = writer;
+            _writers.add(writer);
+            if (obsidianFrontmatter) {
+              _writeObsidianFrontmatter(
+                writer,
+                formattedTime,
+                title: title,
+                author: row['author'] as String,
+                progress: row['progress'] as int,
+                extraTags: _decodeExportTags(row['book_tags']),
+              );
+            }
+            writer.write('# 📖 $title\n\n导出时间: $formattedTime\n\n');
+          }
+          final ch = row['chapter_title'] as String? ?? '';
+          if (ch.isNotEmpty && ch != chapter) {
+            chapter = ch;
+            activeWriter!.write('\n## $ch\n\n');
+          }
+          activeWriter!.write(_formatEntryLine(row));
+          entryCount++;
+        }
+        after = rows.last['position'] as int;
+      }
+      await commitCurrentBook();
+    } catch (error, stack) {
+      guard.record(error, stack);
+    }
+    final dangling = activeWriter;
+    if (dangling != null) {
+      await guard.clean(dangling.close);
+      _writers.remove(dangling);
+    }
+    await guard.clean(() async {
+      await snapshot?.close();
+      _snapshots.remove(snapshot);
+    });
+    if (staging != null) {
+      await guard.clean(() => _deleteIfPresent(staging!, recursive: true));
+    }
+    if (snapshotDirectory != null) {
+      await guard
+          .clean(() => _deleteIfPresent(snapshotDirectory!, recursive: true));
+    }
+    if (!db.isActive) {
+      guard.record(StateError('账号会话已结束'), StackTrace.current);
+    }
+    if (guard.failure != null) {
+      Error.throwWithStackTrace(guard.failure!, guard.failureStack!);
+    }
+    return VaultExportResult(
+      books: bookCount,
+      entries: entryCount,
+      directoryPath: targetDir.path,
+    );
+  }
+
   static Future<void> exportAndShare({
     String? bookId,
+    String query = '',
+    ReadingFilter filter = ReadingFilter.all,
+    String? tag,
     bool obsidianFrontmatter = false,
   }) async {
     final db = DatabaseService.instance;
     final path = await exportToMarkdown(
       bookId: bookId,
+      query: query,
+      filter: filter,
+      tag: tag,
       obsidianFrontmatter: obsidianFrontmatter,
     );
     db.requireActive();
