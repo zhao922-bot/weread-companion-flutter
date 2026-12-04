@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Validate Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Parse and verify version
+        id: version
+        run: |
+          VERSION=$(grep -E '^version:' pubspec.yaml | head -n 1 | sed -E 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+          if [ -z "$VERSION" ]; then
+            echo "Failed to parse semver from pubspec.yaml" >&2
+            exit 1
+          fi
+          TAG="v$VERSION"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_name }}" != "$TAG" ]; then
+            echo "Git tag '${{ github.ref_name }}' does not match pubspec.yaml version '$TAG'" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows Installer & Portable ZIP
+    needs: prepare
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run quality & 100% coverage gates
+        run: .\tool\check.ps1
+
+      - name: Build Windows release
+        run: flutter build windows --release --no-pub
+
+      - name: Smoke-test Windows runner
+        run: .\tool\check_windows_runner.ps1
+
+      - name: Package Windows setup EXE and portable ZIP
+        run: .\tool\package_windows.ps1 -Version '${{ needs.prepare.outputs.version }}'
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            build/releases/readamber-v${{ needs.prepare.outputs.version }}-windows-x64-setup.exe
+            build/releases/readamber-v${{ needs.prepare.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Build Signed Android APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Configure Android release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_STORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Missing Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_STORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)." >&2
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/upload-keystore.jks
+          printf '%s\n' \
+            "storeFile=upload-keystore.jks" \
+            "storePassword=$ANDROID_STORE_PASSWORD" \
+            "keyAlias=$ANDROID_KEY_ALIAS" \
+            "keyPassword=$ANDROID_KEY_PASSWORD" \
+            > android/key.properties
+
+      - name: Build Android release APK
+        run: flutter build apk --release --no-pub
+
+      - name: Stage release APK
+        run: |
+          mkdir -p build/releases
+          cp build/app/outputs/flutter-apk/app-release.apk "build/releases/readamber-v${{ needs.prepare.outputs.version }}-android.apk"
+
+      - name: Clean temporary signing files
+        if: always()
+        run: rm -f android/upload-keystore.jks android/key.properties
+
+      - name: Upload Android release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: build/releases/readamber-v${{ needs.prepare.outputs.version }}-android.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-windows, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          sha256sum readamber-v* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ReadAmber ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/readamber-v${{ needs.prepare.outputs.version }}-android.apk
+            dist/readamber-v${{ needs.prepare.outputs.version }}-windows-x64-setup.exe
+            dist/readamber-v${{ needs.prepare.outputs.version }}-windows-x64.zip
+            dist/SHA256SUMS.txt

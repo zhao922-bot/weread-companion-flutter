@@ -6,7 +6,7 @@ if (!$Version) {
 }
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version' }
 $bundle = Join-Path $repoRoot 'build/windows/x64/runner/Release'
-foreach ($required in @('weread_companion.exe', 'flutter_windows.dll', 'sqlite3.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'data/app.so', 'data/icudtl.dat')) {
+foreach ($required in @('weread_companion.exe', 'flutter_windows.dll', 'sqlite3.dll', 'flutter_secure_storage_windows_plugin.dll', 'url_launcher_windows_plugin.dll', 'file_selector_windows_plugin.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'data/app.so', 'data/icudtl.dat')) {
     if (!(Test-Path -LiteralPath (Join-Path $bundle $required))) { throw "Missing runtime file: $required" }
 }
 $output = Join-Path $repoRoot 'build/releases'
