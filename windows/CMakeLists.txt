@@ -84,6 +84,7 @@ execute_process(
 if(NOT SQLITE_RUNTIME_RESULT EQUAL 0 OR NOT EXISTS "${SQLITE_RUNTIME_DLL}")
   message(FATAL_ERROR "Could not resolve the pinned SQLite runtime")
 endif()
+file(TO_CMAKE_PATH "${SQLITE_RUNTIME_DLL}" SQLITE_RUNTIME_DLL)
 set(SQLITE_RUNTIME_DLL "${SQLITE_RUNTIME_DLL}" PARENT_SCOPE)
 endfunction()
 resolve_sqlite_runtime()

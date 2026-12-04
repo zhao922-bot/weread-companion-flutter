@@ -17,5 +17,7 @@ void main() {
   if (!dll.existsSync()) {
     throw StateError('SQLite runtime is missing: ${dll.path}');
   }
-  stdout.write(dll.path);
+  // Emit forward slashes so CMake never interprets \r/\n/\t (e.g. \runneradmin)
+  // as escape sequences inside generated cmake_install.cmake strings.
+  stdout.write(dll.path.replaceAll('\\', '/'));
 }
