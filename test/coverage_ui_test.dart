@@ -140,9 +140,11 @@ class _LateSync extends SyncService {
   final Future<void> release;
   bool started = false;
   @override
-  Future<SyncResult> syncAll(
-      {void Function(int)? onBooks,
-      void Function(BookSyncResult, int)? onProgress}) async {
+  Future<SyncResult> syncAll({
+    void Function(int)? onBooks,
+    void Function(BookSyncResult, int)? onProgress,
+    bool incremental = false,
+  }) async {
     started = true;
     await release;
     onBooks?.call(1);

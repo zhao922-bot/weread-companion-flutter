@@ -100,7 +100,10 @@ class _CookieLoginPageState extends State<CookieLoginPage> {
   void _showMsg(String msg, {bool isError = false}) {
     if (!_isActive) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), backgroundColor: isError ? ReadAmberPalette.of(context).error : null),
+      SnackBar(
+        content: Text(msg),
+        backgroundColor: isError ? ReadAmberColors.error : null,
+      ),
     );
   }
 

@@ -602,7 +602,7 @@ void main() {
     expect(find.text('流式片段...'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('AI 摘要生成或保存失败'), findsOneWidget);
+    expect(find.text('已取消生成摘要'), findsOneWidget);
 
     // 历史摘要分页加载更多（> 50 条）
     await tester.runAsync(() async {

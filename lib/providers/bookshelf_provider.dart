@@ -48,6 +48,8 @@ class BookshelfProvider extends ChangeNotifier {
   BookshelfFilter _filter = BookshelfFilter.all;
   BookshelfSort _sort = BookshelfSort.recent;
   bool _loading = false;
+  bool _syncing = false;
+  Future<String>? _activeSync;
   String? _error;
   int _sessionRevision = -1;
 
@@ -62,13 +64,15 @@ class BookshelfProvider extends ChangeNotifier {
     _filter = BookshelfFilter.all;
     _sort = BookshelfSort.recent;
     _loading = false;
+    _syncing = false;
+    _activeSync = null;
     _error = null;
     lastSyncResult = null;
     notifyListeners();
   }
 
   List<Book> get books => _filtered;
-  bool get isLoading => _loading;
+  bool get isLoading => _loading || _syncing;
   String? get error => _error;
   BookshelfFilter get filter => _filter;
   BookshelfSort get sort => _sort;
@@ -105,13 +109,25 @@ class BookshelfProvider extends ChangeNotifier {
   /// 从服务器同步数据
   /// [config] 可选，传入主 AppConfig 实例以保持一致性
   /// 返回同步结果信息，供 UI 显示
-  Future<String> syncFromServer({AppConfig? config}) async {
-    if (_disposed) throw StateError('书架会话已结束');
+  Future<String> syncFromServer({AppConfig? config}) {
+    if (_disposed) return Future.error(StateError('书架会话已结束'));
+    if (_syncing && _activeSync != null) return _activeSync!;
     final revision = _sessionRevision;
-    _loading = true;
+    _syncing = true;
     _error = null;
     notifyListeners();
+    late final Future<String> task;
+    task = _runSyncFromServer(config: config, revision: revision).whenComplete(() {
+      if (identical(_activeSync, task)) _activeSync = null;
+    });
+    _activeSync = task;
+    return task;
+  }
 
+  Future<String> _runSyncFromServer({
+    AppConfig? config,
+    required int revision,
+  }) async {
     try {
       final service = await SyncService.connect(config: config,
           isCancelled: () => _disposed || revision != _sessionRevision);
@@ -123,14 +139,13 @@ class BookshelfProvider extends ChangeNotifier {
 
       lastSyncResult = result;
       final msg = result.summary;
-      _error = null;
-      _loading = false;
+      _syncing = false;
       notifyListeners();
       return msg;
     } catch (e) {
       if (_disposed || revision != _sessionRevision) rethrow;
       _error = e.toString();
-      _loading = false;
+      _syncing = false;
       notifyListeners();
       rethrow;
     }

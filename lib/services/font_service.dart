@@ -162,6 +162,19 @@ class FontService {
     return downloaded;
   }
 
+  static bool _isValidFontBytes(Uint8List bytes) {
+    if (bytes.length < 4) return false;
+    final b0 = bytes[0];
+    final b1 = bytes[1];
+    final b2 = bytes[2];
+    final b3 = bytes[3];
+    // TTF (00 01 00 00), OTF (OTTO), Apple TrueType (true), TTC (ttcf)
+    return (b0 == 0x00 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) ||
+        (b0 == 0x4F && b1 == 0x54 && b2 == 0x54 && b3 == 0x4F) ||
+        (b0 == 0x74 && b1 == 0x72 && b2 == 0x75 && b3 == 0x65) ||
+        (b0 == 0x74 && b1 == 0x74 && b2 == 0x63 && b3 == 0x66);
+  }
+
   Future<void> loadFont(OpenSourceFont font) async {
     if (_loadedFamilies.contains(font.family)) return;
     final file = await fontFile(font);
@@ -169,7 +182,7 @@ class FontService {
       throw StateError('字体文件尚未下载');
     }
     final bytes = await file.readAsBytes();
-    if (bytes.isEmpty) {
+    if (!_isValidFontBytes(bytes)) {
       throw StateError('字体文件已损坏，请重新下载');
     }
     await _registerFont(font.family, bytes);
@@ -198,10 +211,14 @@ class FontService {
           }
         },
       );
+      final bytes = await temp.readAsBytes();
+      if (!_isValidFontBytes(bytes)) {
+        throw StateError('字体文件已损坏，请重新下载');
+      }
+      await _registerFont(font.family, bytes);
       if (await target.exists()) await target.delete();
       await temp.rename(target.path);
-      _loadedFamilies.remove(font.family);
-      await loadFont(font);
+      _loadedFamilies.add(font.family);
     } catch (_) {
       if (await temp.exists()) await temp.delete();
       rethrow;

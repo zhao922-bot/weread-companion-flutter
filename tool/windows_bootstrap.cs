@@ -28,7 +28,11 @@ internal static class WindowsBootstrap
             {
                 using (running)
                 {
-                    if (String.Equals(running.MainModule.FileName, app,
+                    string runningPath = null;
+                    try { runningPath = running.MainModule.FileName; }
+                    catch (System.ComponentModel.Win32Exception) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    if (String.Equals(runningPath, app,
                             StringComparison.OrdinalIgnoreCase))
                         throw new IOException("Please close ReadAmber before updating.");
                 }

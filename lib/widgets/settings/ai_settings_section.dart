@@ -95,7 +95,7 @@ class _AiSettingsSectionState extends State<AiSettingsSection> {
   }
 
   Future<void> _testConnection() async {
-    final url = _baseUrl.text.trim();
+    final url = _baseUrl.text.trim().replaceFirst(RegExp(r'/+$'), '');
     if (_apiKey.text.trim().isEmpty || !AppConfig.isHttpsUrl(url)) {
       _feedback('请先填写 API Key 和有效的 HTTPS 服务地址');
       return;

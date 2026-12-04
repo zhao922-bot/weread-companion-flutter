@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import 'providers/bookshelf_provider.dart';
@@ -6,6 +8,7 @@ import 'providers/notes_provider.dart';
 import 'providers/app_config_provider.dart';
 import 'services/config.dart';
 import 'services/platform_database.dart';
+import 'services/update_reminder_service.dart';
 import 'pages/bookshelf_page.dart';
 import 'pages/notes_page.dart';
 import 'pages/report_page.dart';
@@ -63,7 +66,8 @@ class ReadAmberApp extends StatelessWidget {
 }
 
 class MainScreen extends StatefulWidget {
-  const MainScreen({super.key});
+  final UpdateReminderController? updateReminder;
+  const MainScreen({super.key, this.updateReminder});
 
   @override
   State<MainScreen> createState() => _MainScreenState();
@@ -75,15 +79,70 @@ class _MainScreenState extends State<MainScreen> {
   final Set<int> _visited = {0};
   int? _sessionRevision;
   bool? _canBrowseLocal;
+  final ValueNotifier<int> _focusSearch = ValueNotifier<int>(0);
+  final ValueNotifier<int> _triggerRefresh = ValueNotifier<int>(0);
+  final ValueNotifier<int> _showNotesList = ValueNotifier<int>(0);
+  late final UpdateReminderController _updateReminder =
+      widget.updateReminder ?? UpdateReminderController();
+
+  @override
+  void initState() {
+    super.initState();
+    _updateReminder.addListener(_onUpdateStateChanged);
+    unawaited(_updateReminder.checkIfDue());
+  }
+
+  void _onUpdateStateChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _updateReminder.removeListener(_onUpdateStateChanged);
+    if (widget.updateReminder == null) _updateReminder.dispose();
+    _focusSearch.dispose();
+    _triggerRefresh.dispose();
+    _showNotesList.dispose();
+    super.dispose();
+  }
+
+  void _openNotesWithTag(String tag) {
+    unawaited(context.read<NotesProvider>().setTagFilter(tag));
+    _showNotesList.value++;
+    _selectTab(1);
+  }
 
   Widget _page(int index) {
     final active = index == _currentIndex;
     return switch (index) {
-      0 => BookshelfPage(isActive: active),
-      1 => NotesPage(isActive: active),
-      2 => ReportPage(isActive: active),
-      _ => SettingsPage(isActive: active),
+      0 => BookshelfPage(
+          isActive: active,
+          focusSearchSignal: _focusSearch,
+          refreshSignal: _triggerRefresh,
+        ),
+      1 => NotesPage(
+          isActive: active,
+          focusSearchSignal: _focusSearch,
+          refreshSignal: _triggerRefresh,
+          showListSignal: _showNotesList,
+        ),
+      2 => ReportPage(
+          isActive: active,
+          onSelectTag: _openNotesWithTag,
+          refreshSignal: _triggerRefresh,
+        ),
+      _ => SettingsPage(
+          isActive: active,
+          updateReminder: _updateReminder,
+        ),
     };
+  }
+
+  Widget _navIcon(int index, IconData icon) {
+    if (index == 3 && _updateReminder.hasUpdate) {
+      return Badge(child: Icon(icon));
+    }
+    return Icon(icon);
   }
 
   void _selectTab(int index) {
@@ -166,52 +225,73 @@ class _MainScreenState extends State<MainScreen> {
       ],
     );
 
-    return Scaffold(
-      body: isWide
-          ? Row(
-              children: [
-                NavigationRail(
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.digit1,
+            control: true, includeRepeats: false): () => _selectTab(0),
+        const SingleActivator(LogicalKeyboardKey.digit2,
+            control: true, includeRepeats: false): () => _selectTab(1),
+        const SingleActivator(LogicalKeyboardKey.digit3,
+            control: true, includeRepeats: false): () => _selectTab(2),
+        const SingleActivator(LogicalKeyboardKey.digit4,
+            control: true, includeRepeats: false): () => _selectTab(3),
+        const SingleActivator(LogicalKeyboardKey.keyF,
+            control: true, includeRepeats: false): () => _focusSearch.value++,
+        const SingleActivator(LogicalKeyboardKey.keyR,
+            control: true, includeRepeats: false): () => _triggerRefresh.value++,
+        const SingleActivator(LogicalKeyboardKey.f5, includeRepeats: false): () =>
+            _triggerRefresh.value++,
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          body: isWide
+              ? Row(
+                  children: [
+                    NavigationRail(
+                      selectedIndex: _currentIndex,
+                      onDestinationSelected: _selectTab,
+                      labelType: NavigationRailLabelType.all,
+                      leading: const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 12),
+                        child: Image(
+                          image: AssetImage(
+                              'assets/branding/readamber-v1/readamber-icon-128.png'),
+                          width: 32,
+                          height: 32,
+                          semanticLabel: '阅珀应用图标',
+                        ),
+                      ),
+                      destinations: [
+                        for (var i = 0; i < _destinations.length; i++)
+                          NavigationRailDestination(
+                            icon: _navIcon(i, _destinations[i].$1),
+                            selectedIcon: _navIcon(i, _destinations[i].$2),
+                            label: Text(_destinations[i].$3),
+                          ),
+                      ],
+                    ),
+                    const VerticalDivider(width: 1, thickness: 1),
+                    Expanded(child: bodyContent),
+                  ],
+                )
+              : bodyContent,
+          bottomNavigationBar: isWide
+              ? null
+              : NavigationBar(
                   selectedIndex: _currentIndex,
                   onDestinationSelected: _selectTab,
-                  labelType: NavigationRailLabelType.all,
-                  leading: const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 12),
-                    child: Image(
-                      image: AssetImage(
-                          'assets/branding/readamber-v1/readamber-icon-128.png'),
-                      width: 32,
-                      height: 32,
-                      semanticLabel: '阅珀应用图标',
-                    ),
-                  ),
                   destinations: [
-                    for (final d in _destinations)
-                      NavigationRailDestination(
-                        icon: Icon(d.$1),
-                        selectedIcon: Icon(d.$2),
-                        label: Text(d.$3),
+                    for (var i = 0; i < _destinations.length; i++)
+                      NavigationDestination(
+                        icon: _navIcon(i, _destinations[i].$1),
+                        selectedIcon: _navIcon(i, _destinations[i].$2),
+                        label: _destinations[i].$3,
                       ),
                   ],
                 ),
-                const VerticalDivider(width: 1, thickness: 1),
-                Expanded(child: bodyContent),
-              ],
-            )
-          : bodyContent,
-      bottomNavigationBar: isWide
-          ? null
-          : NavigationBar(
-              selectedIndex: _currentIndex,
-              onDestinationSelected: _selectTab,
-              destinations: [
-                for (final d in _destinations)
-                  NavigationDestination(
-                    icon: Icon(d.$1),
-                    selectedIcon: Icon(d.$2),
-                    label: d.$3,
-                  ),
-              ],
-            ),
+        ),
+      ),
     );
   }
 }

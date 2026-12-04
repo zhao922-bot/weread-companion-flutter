@@ -31,10 +31,15 @@ class ReleaseUpdateService {
   void dispose() => _dio.close(force: true);
 
   // Release availability uses SemVer precedence, which ignores build metadata.
-  Version _version(String value) {
+  static Version _parseVersion(String value) {
     final version = Version.parse(value.replaceFirst(_versionPrefix, ''));
     return Version.parse(version.toString().split('+').first);
   }
+
+  static bool isNewerVersion(String candidate, String installed) =>
+      _parseVersion(candidate) > _parseVersion(installed);
+
+  Version _version(String value) => _parseVersion(value);
 
   Future<AppUpdate?> check(
     String installedVersion,

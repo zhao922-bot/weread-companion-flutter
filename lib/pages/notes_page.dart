@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:weread_companion/theme/readamber_theme.dart';
@@ -13,6 +15,7 @@ import '../models/book.dart';
 import '../models/bookmark.dart';
 import '../utils/date_format.dart';
 import '../widgets/account_session_guard.dart';
+import '../widgets/highlighted_text.dart';
 import '../widgets/readamber_chip.dart';
 import '../widgets/reading_tag_widgets.dart';
 import 'ai_summary_page.dart';
@@ -24,12 +27,18 @@ class NotesPage extends StatefulWidget {
   final DatabaseService? database;
   final bool isActive;
   final AIService Function(AppConfig)? aiServiceFactory;
+  final ValueListenable<int>? focusSearchSignal;
+  final ValueListenable<int>? refreshSignal;
+  final ValueListenable<int>? showListSignal;
   const NotesPage({
     super.key,
     this.reference,
     this.database,
     this.isActive = true,
     this.aiServiceFactory,
+    this.focusSearchSignal,
+    this.refreshSignal,
+    this.showListSignal,
   });
 
   @override
@@ -39,11 +48,13 @@ class NotesPage extends StatefulWidget {
 class _NotesPageState extends State<NotesPage> {
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
   final ScrollController _scrollController = ScrollController();
 
   final _filters = ReadingFilter.values;
   bool _preparingSummary = false;
   bool _exporting = false;
+  bool _interpreting = false;
   String? _selectedBookTitle;
   Future<Map<String, dynamic>?>? _target;
   NotesProvider? _provider;
@@ -77,6 +88,9 @@ class _NotesPageState extends State<NotesPage> {
       SyncService.changes.addListener(_reloadReference);
       return;
     }
+    widget.focusSearchSignal?.addListener(_onFocusSearchShortcut);
+    widget.refreshSignal?.addListener(_onRefreshShortcut);
+    widget.showListSignal?.addListener(_onShowListSignal);
     _scrollController.addListener(() {
       if (widget.isActive &&
           _subTab == 0 &&
@@ -92,9 +106,36 @@ class _NotesPageState extends State<NotesPage> {
     });
   }
 
+  void _onFocusSearchShortcut() {
+    if (!mounted || !widget.isActive) return;
+    _selectSubTab(0);
+    _searchFocusNode.requestFocus();
+  }
+
+  void _onRefreshShortcut() {
+    if (!mounted || !widget.isActive || _subTab != 0) return;
+    _provider?.loadNotes();
+  }
+
+  void _onShowListSignal() {
+    _selectSubTab(0);
+  }
+
   @override
   void didUpdateWidget(covariant NotesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusSearchSignal != widget.focusSearchSignal) {
+      oldWidget.focusSearchSignal?.removeListener(_onFocusSearchShortcut);
+      widget.focusSearchSignal?.addListener(_onFocusSearchShortcut);
+    }
+    if (oldWidget.refreshSignal != widget.refreshSignal) {
+      oldWidget.refreshSignal?.removeListener(_onRefreshShortcut);
+      widget.refreshSignal?.addListener(_onRefreshShortcut);
+    }
+    if (oldWidget.showListSignal != widget.showListSignal) {
+      oldWidget.showListSignal?.removeListener(_onShowListSignal);
+      widget.showListSignal?.addListener(_onShowListSignal);
+    }
     if (widget.reference != null || oldWidget.isActive == widget.isActive) {
       return;
     }
@@ -109,8 +150,12 @@ class _NotesPageState extends State<NotesPage> {
 
   @override
   void dispose() {
+    widget.focusSearchSignal?.removeListener(_onFocusSearchShortcut);
+    widget.refreshSignal?.removeListener(_onRefreshShortcut);
+    widget.showListSignal?.removeListener(_onShowListSignal);
     _provider?.setActive(false);
     SyncService.changes.removeListener(_reloadReference);
+    _searchFocusNode.dispose();
     _searchController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -163,7 +208,16 @@ class _NotesPageState extends State<NotesPage> {
           .toSet()
           .toList();
       final title = bookTitles.length == 1 ? bookTitles.first : '多本书籍合集';
-      await generateSummary(context, title, '', notes, database: db);
+      await generateSummary(
+        context,
+        title,
+        '',
+        notes,
+        database: db,
+        serviceFactory: widget.aiServiceFactory,
+        pickStyle: true,
+        stream: true,
+      );
     } catch (e) {
       if (mounted && owner?.isActive == true) {
         ScaffoldMessenger.of(context)
@@ -182,7 +236,10 @@ class _NotesPageState extends State<NotesPage> {
       isScrollControlled: true,
       builder: (_) => AccountSessionGuard(
         database: db,
-        child: _DailyReviewSheet(database: db),
+        child: _DailyReviewSheet(
+          database: db,
+          onOpenBook: _openBookDetail,
+        ),
       ),
     );
   }
@@ -190,52 +247,61 @@ class _NotesPageState extends State<NotesPage> {
   /// 按书籍筛选
   Future<void> _pickBookFilter(NotesProvider provider) async {
     final db = DatabaseService.instance;
-    final books = await db.getBooksWithItems();
-    if (mounted) {
+    try {
+      final books = await db.getBooksWithItems();
+      if (!mounted || !db.isActive) return;
       final picked =
           await showModalBottomSheet<({String? bookId, String? title})>(
         context: context,
-        builder: (sheetContext) => SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Padding(
-                padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
-                child: Text('按书籍筛选',
-                    style:
-                        TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-              ),
-              ListTile(
-                leading: const Icon(Icons.all_inbox_outlined),
-                title: const Text('全部书籍'),
-                selected: provider.selectedBookId == null,
-                onTap: () =>
-                    Navigator.pop(sheetContext, (bookId: null, title: null)),
-              ),
-              Flexible(
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: books.length,
-                  itemBuilder: (_, i) {
-                    final item = books[i];
-                    return ListTile(
-                      leading: const Icon(Icons.menu_book_outlined),
-                      title: Text(item.title,
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                      selected: provider.selectedBookId == item.bookId,
-                      onTap: () => Navigator.pop(sheetContext,
-                          (bookId: item.bookId, title: item.title)),
-                    );
-                  },
+        builder: (sheetContext) => AccountSessionGuard(
+          database: db,
+          child: SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
+                  child: Text('按书籍筛选',
+                      style:
+                          TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
                 ),
-              ),
-            ],
+                ListTile(
+                  leading: const Icon(Icons.all_inbox_outlined),
+                  title: const Text('全部书籍'),
+                  selected: provider.selectedBookId == null,
+                  onTap: () =>
+                      Navigator.pop(sheetContext, (bookId: null, title: null)),
+                ),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: books.length,
+                    itemBuilder: (_, i) {
+                      final item = books[i];
+                      return ListTile(
+                        leading: const Icon(Icons.menu_book_outlined),
+                        title: Text(item.title,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        selected: provider.selectedBookId == item.bookId,
+                        onTap: () => Navigator.pop(sheetContext,
+                            (bookId: item.bookId, title: item.title)),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       );
-      if (picked != null && mounted) {
+      if (picked != null && mounted && db.isActive) {
         setState(() => _selectedBookTitle = picked.title);
         provider.setBookFilter(picked.bookId);
+      }
+    } catch (e) {
+      if (mounted && db.isActive) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('读取书籍列表失败: $e')));
       }
     }
   }
@@ -276,20 +342,23 @@ class _NotesPageState extends State<NotesPage> {
   }
 
   Future<void> _interpretNote(NoteItem note) async {
-    final config = AppConfig();
-    await config.load();
-    final service =
-        widget.aiServiceFactory?.call(config) ?? AIService(config: config);
-    if (!service.isConfigured) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('请先在设置中配置 AI API')));
-      }
-      return;
-    }
+    if (_interpreting) return;
+    final db = DatabaseService.instance;
+    _interpreting = true;
     try {
+      final config = AppConfig();
+      await config.load();
+      final service =
+          widget.aiServiceFactory?.call(config) ?? AIService(config: config);
+      if (!service.isConfigured) {
+        if (mounted && widget.isActive && db.isActive) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('请先在设置中配置 AI API')));
+        }
+        return;
+      }
       final result = await service.interpretQuote(note.content, note.bookTitle);
-      if (mounted) {
+      if (mounted && widget.isActive && db.isActive) {
         await showDialog<void>(
           context: context,
           builder: (dialogContext) => AlertDialog(
@@ -305,17 +374,20 @@ class _NotesPageState extends State<NotesPage> {
         );
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && widget.isActive && db.isActive) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('AI 解读失败: $e')));
       }
+    } finally {
+      _interpreting = false;
     }
   }
 
   Future<void> _openBookDetail(NoteItem note) async {
     final db = DatabaseService.instance;
-    final row = await db.getBook(note.bookId);
-    if (mounted) {
+    try {
+      final row = await db.getBook(note.bookId);
+      if (!mounted || !db.isActive) return;
       final book = row != null
           ? Book.fromJson(row)
           : Book(bookId: note.bookId, title: note.bookTitle);
@@ -324,6 +396,11 @@ class _NotesPageState extends State<NotesPage> {
           builder: (_) => BookDetailPage(book: book, database: db),
         ),
       );
+    } catch (e) {
+      if (mounted && db.isActive) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('打开书籍失败: $e')));
+      }
     }
   }
 
@@ -343,8 +420,7 @@ class _NotesPageState extends State<NotesPage> {
       );
       if (context.mounted && owner.isActive) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: const Text('笔记已导出并分享'), backgroundColor: ReadAmberPalette.of(context).action),
+          const SnackBar(content: Text('笔记已导出并分享')),
         );
       }
     } catch (e) {
@@ -498,6 +574,7 @@ class _NotesPageState extends State<NotesPage> {
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
                     child: TextField(
                       controller: _searchController,
+                      focusNode: _searchFocusNode,
                       decoration: InputDecoration(
                         hintText: '搜索笔记内容或书名...',
                         hintStyle: TextStyle(color: ReadAmberPalette.of(context).muted),
@@ -758,7 +835,9 @@ class _NotesPageState extends State<NotesPage> {
               return const Center(child: CircularProgressIndicator());
             }
             return TextButton(
-                onPressed: provider.loadMore,
+                onPressed: provider.error != null
+                    ? provider.loadNotes
+                    : provider.loadMore,
                 child: Text(provider.error == null
                     ? '加载更多'
                     : '加载失败，点击重试: ${provider.error}'));
@@ -767,6 +846,7 @@ class _NotesPageState extends State<NotesPage> {
           return _NoteCard(
             key: ValueKey('${note.source.name}:${note.id}'),
             note: note,
+            highlightQuery: _searchQuery,
             onFavoriteToggle: () => provider.toggleFavorite(note),
             onCopy: () => _copyNote(note),
             onInterpret: () => _interpretNote(note),
@@ -795,6 +875,7 @@ class _NotesPageState extends State<NotesPage> {
 class _NoteCard extends StatefulWidget {
   final bool initiallyExpanded;
   final NoteItem note;
+  final String highlightQuery;
   final Future<void> Function() onFavoriteToggle;
   final VoidCallback? onCopy;
   final VoidCallback? onInterpret;
@@ -806,6 +887,7 @@ class _NoteCard extends StatefulWidget {
     super.key,
     this.initiallyExpanded = false,
     required this.note,
+    this.highlightQuery = '',
     required this.onFavoriteToggle,
     this.onCopy,
     this.onInterpret,
@@ -954,15 +1036,17 @@ class _NoteCardState extends State<_NoteCard> {
                           ),
                         ),
                       ),
-                      child: Text(
+                      child: HighlightedText(
                         displayContent,
+                        query: widget.highlightQuery,
                         style: TextStyle(
                             fontSize: 14, height: 1.6, color: ReadAmberPalette.of(context).inkSoft),
                       ),
                     )
                   else
-                    Text(
+                    HighlightedText(
                       displayContent,
+                      query: widget.highlightQuery,
                       style: TextStyle(
                           fontSize: 14, height: 1.6, color: ReadAmberPalette.of(context).inkSoft),
                     ),
@@ -1018,45 +1102,65 @@ class _NoteCardState extends State<_NoteCard> {
                       if (widget.onEditTags != null)
                         IconButton(
                           tooltip: '编辑标签',
+                          style: IconButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(32, 32),
+                            padding: EdgeInsets.zero,
+                          ),
                           icon: Icon(Icons.label_outline,
                               size: 16, color: ReadAmberPalette.of(context).inkSoft),
-                          visualDensity: VisualDensity.compact,
                           onPressed: widget.onEditTags,
                         ),
                       if (widget.onCopy != null)
                         IconButton(
                           tooltip: '复制原文',
+                          style: IconButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(32, 32),
+                            padding: EdgeInsets.zero,
+                          ),
                           icon: Icon(Icons.copy_rounded,
                               size: 16,
                               color: ReadAmberPalette.of(context).muted),
-                          visualDensity: VisualDensity.compact,
                           onPressed: widget.onCopy,
                         ),
                       if (widget.onInterpret != null)
                         IconButton(
                           tooltip: 'AI 解读',
+                          style: IconButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(32, 32),
+                            padding: EdgeInsets.zero,
+                          ),
                           icon: Icon(Icons.auto_awesome_outlined,
                               size: 16,
                               color: ReadAmberPalette.of(context).amberText),
-                          visualDensity: VisualDensity.compact,
                           onPressed: widget.onInterpret,
                         ),
                       if (widget.onMakeCard != null)
                         IconButton(
                           tooltip: '做成金句卡片',
+                          style: IconButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(32, 32),
+                            padding: EdgeInsets.zero,
+                          ),
                           icon: Icon(Icons.style_outlined,
                               size: 16,
                               color: ReadAmberPalette.of(context).amberText),
-                          visualDensity: VisualDensity.compact,
                           onPressed: widget.onMakeCard,
                         ),
                       if (widget.onOpenBook != null)
                         IconButton(
                           tooltip: '查看本书',
+                          style: IconButton.styleFrom(
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            minimumSize: const Size(32, 32),
+                            padding: EdgeInsets.zero,
+                          ),
                           icon: Icon(Icons.menu_book_outlined,
                               size: 16,
                               color: ReadAmberPalette.of(context).inkSoft),
-                          visualDensity: VisualDensity.compact,
                           onPressed: widget.onOpenBook,
                         ),
                     ],
@@ -1073,7 +1177,11 @@ class _NoteCardState extends State<_NoteCard> {
 
 class _DailyReviewSheet extends StatefulWidget {
   final DatabaseService database;
-  const _DailyReviewSheet({required this.database});
+  final Future<void> Function(NoteItem note) onOpenBook;
+  const _DailyReviewSheet({
+    required this.database,
+    required this.onOpenBook,
+  });
 
   @override
   State<_DailyReviewSheet> createState() => _DailyReviewSheetState();
@@ -1083,13 +1191,31 @@ class _DailyReviewSheetState extends State<_DailyReviewSheet> {
   static const _batchSize = 5;
   List<NoteItem> _items = [];
   int _offset = 0;
+  int _todayCount = 0;
   bool _loading = false;
   VoidCallback? _retry;
+  final Set<String> _togglingFavorites = {};
+  String? _inlineNotice;
+  Timer? _noticeTimer;
 
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _noticeTimer?.cancel();
+    super.dispose();
+  }
+
+  void _showNotice(String message) {
+    _noticeTimer?.cancel();
+    setState(() => _inlineNotice = message);
+    _noticeTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _inlineNotice = null);
+    });
   }
 
   Future<void> _load({int offset = 0, NoteItem? reviewed}) async {
@@ -1112,14 +1238,101 @@ class _DailyReviewSheetState extends State<_DailyReviewSheet> {
         offset = 0;
         rows = await db.getDailyReviewItems(dayStart: dayStart, limit: _batchSize);
       }
+      final todayCount = await db.countDailyReviewedItems(dayStart);
       _items = rows.map(NoteItem.fromRow).toList();
       _offset = offset;
+      _todayCount = todayCount;
       _retry = null;
     } catch (_) {
       _retry = () => _load(offset: offset, reviewed: reviewed);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  Future<void> _toggleFavorite(NoteItem item) async {
+    final key = '${item.source.name}:${item.id}';
+    if (!_togglingFavorites.add(key)) return;
+    final db = widget.database;
+    final next = !item.isFav;
+    try {
+      if (item.source == NoteSource.bookmark) {
+        await db.toggleBookmarkFavorite(item.id, next);
+      } else {
+        await db.toggleFavorite(item.id, next);
+      }
+      if (!mounted || !db.isActive) return;
+      setState(() => item.isFav = next);
+      SyncService.changes.publish(
+        db,
+        favoritesOnly: true,
+        bookIds: {item.bookId},
+        itemIds: {key},
+        sources: {item.source.name},
+      );
+    } catch (_) {
+      if (mounted && db.isActive) _showNotice('收藏保存失败');
+    } finally {
+      _togglingFavorites.remove(key);
+    }
+  }
+
+  Future<void> _editTags(NoteItem item) async {
+    final db = widget.database;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => ReadingTagsEditor(
+        database: db,
+        tags: item.tags,
+        onSave: (tags) async {
+          await db.setReadingTags(item, tags);
+          if (!db.isActive) return;
+          final sorted = tags.toList()..sort();
+          if (mounted) {
+            setState(() {
+              final idx = _items.indexOf(item);
+              if (idx >= 0) {
+                _items[idx] = NoteItem(
+                  id: item.id,
+                  bookId: item.bookId,
+                  bookTitle: item.bookTitle,
+                  content: item.content,
+                  chapterTitle: item.chapterTitle,
+                  createdAt: item.createdAt,
+                  isFav: item.isFav,
+                  source: item.source,
+                  tags: sorted,
+                );
+              }
+            });
+          }
+          SyncService.changes.publish(
+            db,
+            kind: SyncChangeKind.items,
+            bookIds: {item.bookId},
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _openQuoteCard(NoteItem item) => showQuoteCardSheet(
+        context,
+        Bookmark(
+          bookmarkId: item.id,
+          bookId: item.bookId,
+          bookTitle: item.bookTitle,
+          markText: item.content,
+          chapterTitle: item.chapterTitle,
+          createdAt: item.createdAt,
+          isFav: item.isFav,
+        ),
+        database: widget.database,
+      );
+
+  Future<void> _copy(NoteItem item) async {
+    await Clipboard.setData(ClipboardData(text: item.content));
+    if (mounted) _showNotice('已复制到剪贴板');
   }
 
   @override
@@ -1136,13 +1349,26 @@ class _DailyReviewSheetState extends State<_DailyReviewSheet> {
               children: [
                 Icon(Icons.auto_stories_outlined, color: palette.amberText),
                 const SizedBox(width: 8),
-                const Expanded(
-                  child: Text('每日回顾',
-                      style:
-                          TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                const Text('每日回顾',
+                    style:
+                        TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _inlineNotice ?? '今日已回顾 $_todayCount 条',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _inlineNotice != null
+                          ? palette.amberText
+                          : palette.muted,
+                    ),
+                  ),
                 ),
                 TextButton.icon(
-                  onPressed: _loading ? null : () => _load(offset: _offset + _batchSize),
+                  onPressed:
+                      _loading ? null : () => _load(offset: _offset + _batchSize),
                   icon: const Icon(Icons.refresh_rounded, size: 18),
                   label: const Text('换一批'),
                 ),
@@ -1174,11 +1400,11 @@ class _DailyReviewSheetState extends State<_DailyReviewSheet> {
                 child: ListView.separated(
                   shrinkWrap: true,
                   itemCount: _items.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 10),
+                  separatorBuilder: (_, __) => const SizedBox(height: 8),
                   itemBuilder: (_, index) {
                     final item = _items[index];
                     return Container(
-                      padding: const EdgeInsets.all(12),
+                      padding: const EdgeInsets.fromLTRB(12, 10, 8, 6),
                       decoration: BoxDecoration(
                         color: palette.canvas,
                         borderRadius: BorderRadius.circular(12),
@@ -1191,20 +1417,125 @@ class _DailyReviewSheetState extends State<_DailyReviewSheet> {
                             item.content,
                             style: TextStyle(
                                 fontSize: 14,
-                                height: 1.6,
+                                height: 1.5,
                                 color: palette.ink),
                           ),
-                          const SizedBox(height: 6),
+                          if (item.tags.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 4,
+                              children: [
+                                for (final tag in item.tags)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: palette.surfaceMuted,
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
+                                    child: Text(
+                                      '#$tag',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: palette.muted,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                          const SizedBox(height: 4),
                           Row(
                             children: [
                               Expanded(
                                 child: Text(
                                   '—— 《${item.bookTitle}》',
-                                  style: TextStyle(fontSize: 12, color: palette.muted),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 12, color: palette.muted),
                                 ),
                               ),
+                              IconButton(
+                                tooltip: item.isFav ? '取消收藏' : '收藏',
+                                style: IconButton.styleFrom(
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  minimumSize: const Size(30, 30),
+                                  padding: EdgeInsets.zero,
+                                ),
+                                icon: Icon(
+                                  item.isFav
+                                      ? Icons.star_rounded
+                                      : Icons.star_border_rounded,
+                                  size: 17,
+                                  color: item.isFav
+                                      ? palette.amberText
+                                      : palette.muted,
+                                ),
+                                onPressed: () => _toggleFavorite(item),
+                              ),
+                              IconButton(
+                                tooltip: '编辑标签',
+                                style: IconButton.styleFrom(
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  minimumSize: const Size(30, 30),
+                                  padding: EdgeInsets.zero,
+                                ),
+                                icon: const Icon(Icons.label_outline, size: 17),
+                                onPressed: () => _editTags(item),
+                              ),
+                              IconButton(
+                                tooltip: '做成金句卡片',
+                                style: IconButton.styleFrom(
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  minimumSize: const Size(30, 30),
+                                  padding: EdgeInsets.zero,
+                                ),
+                                icon: Icon(Icons.style_outlined,
+                                    size: 17, color: palette.amberText),
+                                onPressed: () => _openQuoteCard(item),
+                              ),
+                              IconButton(
+                                tooltip: '查看本书',
+                                style: IconButton.styleFrom(
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  minimumSize: const Size(30, 30),
+                                  padding: EdgeInsets.zero,
+                                ),
+                                icon: const Icon(Icons.menu_book_outlined,
+                                    size: 17),
+                                onPressed: () {
+                                  Navigator.pop(context);
+                                  widget.onOpenBook(item);
+                                },
+                              ),
+                              IconButton(
+                                tooltip: '复制正文',
+                                style: IconButton.styleFrom(
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  minimumSize: const Size(30, 30),
+                                  padding: EdgeInsets.zero,
+                                ),
+                                icon: const Icon(Icons.copy, size: 16),
+                                onPressed: () => _copy(item),
+                              ),
                               TextButton(
-                                onPressed: () => _load(offset: _offset, reviewed: item),
+                                style: TextButton.styleFrom(
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  visualDensity: VisualDensity.compact,
+                                  minimumSize: const Size(0, 30),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 6),
+                                ),
+                                onPressed: () =>
+                                    _load(offset: _offset, reviewed: item),
                                 child: const Text('已回顾'),
                               ),
                             ],

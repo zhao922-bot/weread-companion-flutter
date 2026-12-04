@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:weread_companion/theme/readamber_theme.dart';
 import 'package:provider/provider.dart';
@@ -15,7 +17,14 @@ import 'sync_page.dart';
 
 class BookshelfPage extends StatefulWidget {
   final bool isActive;
-  const BookshelfPage({super.key, this.isActive = true});
+  final ValueListenable<int>? focusSearchSignal;
+  final ValueListenable<int>? refreshSignal;
+  const BookshelfPage({
+    super.key,
+    this.isActive = true,
+    this.focusSearchSignal,
+    this.refreshSignal,
+  });
 
   @override
   State<BookshelfPage> createState() => _BookshelfPageState();
@@ -23,11 +32,14 @@ class BookshelfPage extends StatefulWidget {
 
 class _BookshelfPageState extends State<BookshelfPage> {
   static const _densityKey = 'bookshelf_columns';
+  static const _sortKey = 'bookshelf_sort';
   static const _densityOptions = [0, 2, 3, 4, 5, 6, 8];
   int _crossAxisCount = 0;
   bool _densityLoaded = false;
   bool _savingDensity = false;
+  bool _syncing = false;
   final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
   BookshelfProvider? _provider;
 
   static String _densityLabel(int columns) => switch (columns) {
@@ -43,6 +55,8 @@ class _BookshelfPageState extends State<BookshelfPage> {
   @override
   void initState() {
     super.initState();
+    widget.focusSearchSignal?.addListener(_onFocusSearchShortcut);
+    widget.refreshSignal?.addListener(_onRefreshShortcut);
     _loadDensity();
     // 首次加载数据
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -52,9 +66,28 @@ class _BookshelfPageState extends State<BookshelfPage> {
     });
   }
 
+  void _onFocusSearchShortcut() {
+    if (!mounted || !widget.isActive) return;
+    _searchFocusNode.requestFocus();
+  }
+
+  void _onRefreshShortcut() {
+    if (!mounted || !widget.isActive) return;
+    final provider = _provider;
+    if (provider != null) unawaited(_doSync(provider));
+  }
+
   @override
   void didUpdateWidget(covariant BookshelfPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusSearchSignal != widget.focusSearchSignal) {
+      oldWidget.focusSearchSignal?.removeListener(_onFocusSearchShortcut);
+      widget.focusSearchSignal?.addListener(_onFocusSearchShortcut);
+    }
+    if (oldWidget.refreshSignal != widget.refreshSignal) {
+      oldWidget.refreshSignal?.removeListener(_onRefreshShortcut);
+      widget.refreshSignal?.addListener(_onRefreshShortcut);
+    }
     if (oldWidget.isActive == widget.isActive) return;
     if (!widget.isActive) {
       _provider?.setActive(false);
@@ -74,6 +107,12 @@ class _BookshelfPageState extends State<BookshelfPage> {
       final stored = prefs.get(_densityKey);
       _crossAxisCount =
           stored is int && _densityOptions.contains(stored) ? stored : 0;
+      final storedSort = prefs.getString(_sortKey);
+      if (storedSort != null) {
+        final match =
+            BookshelfSort.values.where((s) => s.name == storedSort).firstOrNull;
+        if (match != null) context.read<BookshelfProvider>().setSort(match);
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
@@ -106,9 +145,22 @@ class _BookshelfPageState extends State<BookshelfPage> {
     }
   }
 
+  Future<void> _setSort(BookshelfProvider provider, BookshelfSort sort) async {
+    provider.setSort(sort);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_sortKey, sort.name);
+    } catch (_) {
+      // 排序已在内存中生效，持久化失败不影响当前浏览。
+    }
+  }
+
   @override
   void dispose() {
+    widget.focusSearchSignal?.removeListener(_onFocusSearchShortcut);
+    widget.refreshSignal?.removeListener(_onRefreshShortcut);
     _provider?.setActive(false);
+    _searchFocusNode.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -126,6 +178,8 @@ class _BookshelfPageState extends State<BookshelfPage> {
 
   /// 同步书架，带错误处理和反馈
   Future<void> _doSync(BookshelfProvider provider) async {
+    if (_syncing) return;
+    _syncing = true;
     final appConfig = context.read<AppConfigProvider>();
     final revision = appConfig.sessionRevision;
     bool isCurrent() => revision == appConfig.sessionRevision;
@@ -146,8 +200,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(bookshelf == null ? msg : '$msg\n${bookshelf.summary}'),
-            backgroundColor: succeeded
-                ? ReadAmberPalette.of(context).ink : ReadAmberPalette.of(context).amberText,
+            backgroundColor: succeeded ? null : ReadAmberColors.amberText,
             duration: const Duration(seconds: 3),
             action: bookshelf == null && succeeded ? null : SnackBarAction(
               label: bookshelf == null ? '失败清单' : '同步详情',
@@ -167,6 +220,8 @@ class _BookshelfPageState extends State<BookshelfPage> {
           SnackBar(content: Text('同步失败: $e'), backgroundColor: ReadAmberColors.error, duration: const Duration(seconds: 3)),
         );
       }
+    } finally {
+      _syncing = false;
     }
   }
 
@@ -200,7 +255,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
               icon: const Icon(Icons.sort_rounded),
               tooltip: '排序方式：${provider.sort.label}',
               initialValue: provider.sort,
-              onSelected: provider.setSort,
+              onSelected: (sort) => _setSort(provider, sort),
               itemBuilder: (context) => [
                 for (final sort in BookshelfSort.values)
                   CheckedPopupMenuItem(
@@ -244,6 +299,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
           final filteredBooks = provider.books;
           final searchField = TextField(
             controller: _searchController,
+            focusNode: _searchFocusNode,
             decoration: InputDecoration(
               hintText: '搜索书名或作者...',
               hintStyle: TextStyle(color: palette.muted, fontSize: 14),
@@ -442,6 +498,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
       return RefreshIndicator(
         onRefresh: () => _doSync(provider),
         child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
           children: [
             SizedBox(
               height: MediaQuery.of(context).size.height * 0.4,
@@ -476,6 +533,7 @@ class _BookshelfPageState extends State<BookshelfPage> {
     return RefreshIndicator(
       onRefresh: () => _doSync(provider),
       child: GridView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: crossAxisCount,

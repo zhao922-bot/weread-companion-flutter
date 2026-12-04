@@ -10,21 +10,23 @@ class AccountSettingsSection extends StatelessWidget {
   const AccountSettingsSection({super.key});
 
   Future<void> _continueCleanup(BuildContext context, AppConfigProvider config) async {
+    final messenger = ScaffoldMessenger.of(context);
     try {
       await config.logout();
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+      if (!messenger.mounted) return;
+      messenger.showSnackBar(
         const SnackBar(content: Text('本地数据清理完成')),
       );
     } catch (_) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+      if (!messenger.mounted) return;
+      messenger.showSnackBar(
         SnackBar(content: Text(config.loginError ?? '清理失败，请重试')),
       );
     }
   }
 
   Future<void> _logout(BuildContext context, AppConfigProvider config) async {
+    final messenger = ScaffoldMessenger.of(context);
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -43,13 +45,13 @@ class AccountSettingsSection extends StatelessWidget {
     if (confirm != true || !context.mounted) return;
     try {
       await config.logout();
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+      if (!messenger.mounted) return;
+      messenger.showSnackBar(
         const SnackBar(content: Text('已退出登录')),
       );
     } catch (_) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+      if (!messenger.mounted) return;
+      messenger.showSnackBar(
         const SnackBar(content: Text('退出登录失败，部分本地数据可能未清除，请重试')),
       );
     }

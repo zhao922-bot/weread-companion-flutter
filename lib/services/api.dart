@@ -92,7 +92,12 @@ class WeReadApi {
 
   static Future<WeReadApi> init({required AppConfig config, required DatabaseService db, Dio? dio}) async {
     if (!db.isActive) throw StateError('账号会话已结束');
-    if (_instance != null && (!identical(_instance!._database, db) || _instance!._cancelled)) {
+    if (_instance != null &&
+        (!identical(_instance!._database, db) ||
+            ((_instance!.config.credentials != null ||
+                    config.credentials != null) &&
+                !identical(_instance!.config, config)) ||
+            _instance!._cancelled)) {
       _instance!.dispose();
       _instance = null;
     }

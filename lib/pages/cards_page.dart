@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:weread_companion/theme/readamber_theme.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/bookmark.dart';
 import '../services/ai_service.dart';
 import '../services/config.dart';
@@ -423,6 +424,7 @@ class _CardsPageState extends State<CardsPage> {
       return RefreshIndicator(
         onRefresh: _loadBookmarks,
         child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
           children: [
             SizedBox(
               height: MediaQuery.of(context).size.height * 0.4,
@@ -453,6 +455,7 @@ class _CardsPageState extends State<CardsPage> {
       return RefreshIndicator(
         onRefresh: _loadBookmarks,
         child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
           children: [
             SizedBox(
               height: MediaQuery.of(context).size.height * 0.4,
@@ -524,6 +527,7 @@ class _CardsPageState extends State<CardsPage> {
     return RefreshIndicator(
       onRefresh: _loadBookmarks,
       child: ListView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.symmetric(vertical: 8),
         itemCount: pagedBookmarks.length,
         itemBuilder: (context, index) {
@@ -696,12 +700,19 @@ class _CardPreview extends StatefulWidget {
 }
 
 class _CardPreviewState extends State<_CardPreview> {
+  static const _prefTemplate = 'card_template';
+  static const _prefFontSize = 'card_font_size';
+  static const _prefCenterAlign = 'card_center_align';
+  static const _prefShowChapter = 'card_show_chapter';
+  static const _prefShowWatermark = 'card_show_watermark';
+
   final GlobalKey _cardKey = GlobalKey();
   double _fontSize = 18.0;
   CardTemplate _template = CardTemplate.paper;
   bool _centerAlign = true;
   bool _showChapter = true;
   bool _showWatermark = true;
+  final Set<String> _touchedStyles = {};
   bool _exporting = false;
   bool _interpreting = false;
   Bookmark? _exportBookmark;
@@ -725,6 +736,72 @@ class _CardPreviewState extends State<_CardPreview> {
     super.initState();
     _titleSubscription = _titleChanges.stream.listen(_onBookTitleChanged);
     unawaited(_loadBookTitle());
+    unawaited(_loadStylePrefs());
+  }
+
+  Future<void> _loadStylePrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      final savedTpl = prefs.getString(_prefTemplate);
+      final tpl = savedTpl == null
+          ? null
+          : CardTemplate.values.where((t) => t.name == savedTpl).firstOrNull;
+      final savedFont = prefs.getDouble(_prefFontSize);
+      final savedAlign = prefs.getBool(_prefCenterAlign);
+      final savedChapter = prefs.getBool(_prefShowChapter);
+      final savedWatermark = prefs.getBool(_prefShowWatermark);
+      setState(() {
+        if (tpl != null && !_touchedStyles.contains(_prefTemplate)) {
+          _template = tpl;
+        }
+        if (savedFont != null &&
+            savedFont >= 12 &&
+            savedFont <= 28 &&
+            !_touchedStyles.contains(_prefFontSize)) {
+          _fontSize = savedFont;
+        }
+        if (savedAlign != null && !_touchedStyles.contains(_prefCenterAlign)) {
+          _centerAlign = savedAlign;
+        }
+        if (savedChapter != null &&
+            !_touchedStyles.contains(_prefShowChapter)) {
+          _showChapter = savedChapter;
+        }
+        if (savedWatermark != null &&
+            !_touchedStyles.contains(_prefShowWatermark)) {
+          _showWatermark = savedWatermark;
+        }
+      });
+    } catch (_) {
+      // 偏好读取失败时保持默认排版样式。
+    }
+  }
+
+  void _updateStyle(String key, VoidCallback mutate) {
+    _touchedStyles.add(key);
+    setState(mutate);
+    unawaited(_saveStylePref(key));
+  }
+
+  Future<void> _saveStylePref(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      switch (key) {
+        case _prefTemplate:
+          await prefs.setString(_prefTemplate, _template.name);
+        case _prefFontSize:
+          await prefs.setDouble(_prefFontSize, _fontSize);
+        case _prefCenterAlign:
+          await prefs.setBool(_prefCenterAlign, _centerAlign);
+        case _prefShowChapter:
+          await prefs.setBool(_prefShowChapter, _showChapter);
+        case _prefShowWatermark:
+          await prefs.setBool(_prefShowWatermark, _showWatermark);
+      }
+    } catch (_) {
+      // 偏好保存失败不影响当前预览与导出。
+    }
   }
 
   @override
@@ -824,7 +901,7 @@ class _CardPreviewState extends State<_CardPreview> {
       final service = widget.aiServiceFactory?.call(config) ??
           AIService(config: config);
       if (!service.isConfigured) {
-        if (mounted) {
+        if (mounted && widget.scope.active && widget.database.isActive) {
           ScaffoldMessenger.of(context)
               .showSnackBar(const SnackBar(content: Text('请先在设置中配置 AI API')));
         }
@@ -834,7 +911,7 @@ class _CardPreviewState extends State<_CardPreview> {
         widget.bookmark.markText,
         _effectiveBookTitle,
       );
-      if (mounted) {
+      if (mounted && widget.scope.active && widget.database.isActive) {
         await showDialog<void>(
           context: context,
           builder: (dialogContext) => AlertDialog(
@@ -850,7 +927,7 @@ class _CardPreviewState extends State<_CardPreview> {
         );
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && widget.scope.active && widget.database.isActive) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('AI 解读失败: $e')));
       }
@@ -1160,7 +1237,7 @@ class _CardPreviewState extends State<_CardPreview> {
                   visualDensity: VisualDensity.compact,
                   onSelected: _exporting
                       ? null
-                      : (_) => setState(() => _template = tpl),
+                      : (_) => _updateStyle(_prefTemplate, () => _template = tpl),
                 ),
               IconButton(
                 tooltip: _centerAlign ? '切换左对齐' : '切换居中对齐',
@@ -1173,7 +1250,8 @@ class _CardPreviewState extends State<_CardPreview> {
                 visualDensity: VisualDensity.compact,
                 onPressed: _exporting
                     ? null
-                    : () => setState(() => _centerAlign = !_centerAlign),
+                    : () => _updateStyle(
+                        _prefCenterAlign, () => _centerAlign = !_centerAlign),
               ),
               IconButton(
                 tooltip: _showChapter ? '隐藏章节' : '显示章节',
@@ -1186,7 +1264,8 @@ class _CardPreviewState extends State<_CardPreview> {
                 visualDensity: VisualDensity.compact,
                 onPressed: _exporting
                     ? null
-                    : () => setState(() => _showChapter = !_showChapter),
+                    : () => _updateStyle(
+                        _prefShowChapter, () => _showChapter = !_showChapter),
               ),
               IconButton(
                 tooltip: _showWatermark ? '隐藏水印' : '显示水印',
@@ -1199,7 +1278,8 @@ class _CardPreviewState extends State<_CardPreview> {
                 visualDensity: VisualDensity.compact,
                 onPressed: _exporting
                     ? null
-                    : () => setState(() => _showWatermark = !_showWatermark),
+                    : () => _updateStyle(_prefShowWatermark,
+                        () => _showWatermark = !_showWatermark),
               ),
               IconButton(
                 tooltip: '编辑书名',
@@ -1251,7 +1331,10 @@ class _CardPreviewState extends State<_CardPreview> {
                     max: 28,
                     divisions: 16,
                     label: _fontSize.toInt().toString(),
-                    onChanged: _exporting ? null : (v) => setState(() => _fontSize = v),
+                    onChanged: _exporting
+                        ? null
+                        : (v) =>
+                            _updateStyle(_prefFontSize, () => _fontSize = v),
                   ),
                 ),
               ),

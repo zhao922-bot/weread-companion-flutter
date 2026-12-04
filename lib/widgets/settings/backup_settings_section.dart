@@ -49,9 +49,9 @@ class _BackupSettingsSectionState extends State<BackupSettingsSection> {
   }
 
   Future<void> _exportObsidianVault() async {
-    final dir = await FileActionService.pickDirectory();
-    if (dir == null || !mounted) return;
     await _run(() async {
+      final dir = await FileActionService.pickDirectory();
+      if (dir == null || !mounted) return;
       final result = await ExportService.exportBooksToDirectory(dir);
       if (mounted) {
         _feedback(result.summary, openDirectoryPath: result.directoryPath);
@@ -99,20 +99,21 @@ class _BackupSettingsSectionState extends State<BackupSettingsSection> {
       ),
     );
     if (mode == null || !mounted) return;
-    final raw = mode == _RestoreMode.file
-        ? await FileActionService.pickJsonFileText()
-        : input;
-    if (raw == null || raw.trim().isEmpty || !mounted) return;
     await _run(() async {
+      final raw = mode == _RestoreMode.file
+          ? await FileActionService.pickJsonFileText()
+          : input;
+      if (raw == null || raw.trim().isEmpty || !mounted) return;
       final result = await BackupService.restoreFromJson(raw.trim());
       if (mounted) _feedback(result.summary);
-    }, '备份恢复完成');
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final canBrowse = context.watch<AppConfigProvider>().canBrowseLocal;
     final enabled = canBrowse && !_working;
+    final desktopSave = FileActionService.supportsSaveDialog;
     return SettingsSection(
       title: '数据与备份',
       children: [
@@ -130,14 +131,16 @@ class _BackupSettingsSectionState extends State<BackupSettingsSection> {
                   )
               : null,
         ),
-        const Divider(height: 1),
-        ListTile(
-          leading: const Icon(Icons.folder_copy_outlined),
-          title: const Text('按书批量导出到 Obsidian 目录'),
-          subtitle: const Text('每本书生成独立 .md 文件，适合直接写入 Obsidian 仓库'),
-          enabled: enabled,
-          onTap: enabled ? _exportObsidianVault : null,
-        ),
+        if (desktopSave) ...[
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.folder_copy_outlined),
+            title: const Text('按书批量导出到 Obsidian 目录'),
+            subtitle: const Text('每本书生成独立 .md 文件，适合直接写入 Obsidian 仓库'),
+            enabled: enabled,
+            onTap: enabled ? _exportObsidianVault : null,
+          ),
+        ],
         const Divider(height: 1),
         ListTile(
           leading: const Icon(Icons.backup_outlined),
@@ -148,14 +151,16 @@ class _BackupSettingsSectionState extends State<BackupSettingsSection> {
               ? () => _run(BackupService.exportAndShare, '已导出完整 JSON 备份')
               : null,
         ),
-        const Divider(height: 1),
-        ListTile(
-          leading: const Icon(Icons.save_alt_rounded),
-          title: const Text('另存完整备份到本地文件'),
-          subtitle: const Text('直接选择本地路径保存 .json 备份文件'),
-          enabled: enabled,
-          onTap: enabled ? _saveBackupToFile : null,
-        ),
+        if (desktopSave) ...[
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.save_alt_rounded),
+            title: const Text('另存完整备份到本地文件'),
+            subtitle: const Text('直接选择本地路径保存 .json 备份文件'),
+            enabled: enabled,
+            onTap: enabled ? _saveBackupToFile : null,
+          ),
+        ],
         const Divider(height: 1),
         ListTile(
           leading: const Icon(Icons.restore_outlined),

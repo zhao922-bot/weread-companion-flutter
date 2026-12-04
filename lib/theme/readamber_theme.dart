@@ -292,8 +292,11 @@ abstract final class ReadAmberTheme {
         ),
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: ReadAmberColors.ink,
+        backgroundColor: brightness == Brightness.dark
+            ? const Color(0xFF28434A)
+            : ReadAmberColors.ink,
         contentTextStyle: withFont(const TextStyle(color: ReadAmberColors.paper)),
+        actionTextColor: ReadAmberColors.amber,
       ),
       progressIndicatorTheme: ProgressIndicatorThemeData(
         color: colors.inkSoft,

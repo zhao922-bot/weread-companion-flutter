@@ -313,6 +313,18 @@ class AppConfig {
       await clean(() async => _removePreference(
           await SharedPreferences.getInstance(), _keys[name]!));
     }
+    for (final prefKey in const [
+      'bookshelf_columns',
+      'bookshelf_sort',
+      'card_template',
+      'card_font_size',
+      'card_center_align',
+      'card_show_chapter',
+      'card_show_watermark',
+    ]) {
+      await clean(() async =>
+          _removePreference(await SharedPreferences.getInstance(), prefKey));
+    }
     await clean(() => _secureStorage.delete(key: _keys['cookie']!));
     await clean(() => _serializeCredentialWrite(() => _secureStorage.delete(key: _keys['credentials']!)));
     await clean(() => _secureStorage.delete(key: _keys['apiKey']!));

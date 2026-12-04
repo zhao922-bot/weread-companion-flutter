@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import 'package:weread_companion/theme/readamber_theme.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
@@ -7,6 +8,9 @@ import 'ai_summary_page.dart';
 import 'cards_page.dart';
 import '../models/book.dart';
 import '../models/bookmark.dart';
+import '../providers/app_config_provider.dart';
+import '../services/ai_service.dart';
+import '../services/config.dart';
 import '../services/database.dart';
 import '../services/export_service.dart';
 import '../providers/notes_provider.dart';
@@ -14,6 +18,7 @@ import '../services/sync_service.dart';
 import '../utils/date_format.dart';
 import '../widgets/account_session_guard.dart';
 import '../widgets/book_cover.dart';
+import '../widgets/highlighted_text.dart';
 import '../widgets/readamber_chip.dart';
 import '../widgets/reading_tag_widgets.dart';
 
@@ -23,12 +28,14 @@ class BookDetailPage extends StatefulWidget {
   final Book book;
   final DatabaseService? database;
   final Future<SyncService> Function()? syncServiceFactory;
+  final AIService Function(AppConfig)? aiServiceFactory;
 
   const BookDetailPage({
     super.key,
     required this.book,
     this.database,
     this.syncServiceFactory,
+    this.aiServiceFactory,
   });
 
   @override
@@ -53,6 +60,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
   bool _preparingSummary = false;
   bool _exportingBook = false;
   bool _syncingBook = false;
+  SyncService? _activeSync;
   bool _groupByChapter = false;
   bool _searching = false;
   String _searchQuery = '';
@@ -86,6 +94,12 @@ class _BookDetailPageState extends State<BookDetailPage> {
       return;
     }
     final event = SyncService.changes;
+    if (event.deletedTag != null && _selectedTag == event.deletedTag) {
+      _selectedTag = null;
+    } else if (event.renamedFromTag != null &&
+        _selectedTag == event.renamedFromTag) {
+      _selectedTag = event.renamedToTag;
+    }
     if (event.kind == SyncChangeKind.bookshelf ||
         (event.bookIds.isNotEmpty &&
             !event.bookIds.contains(widget.book.bookId))) {
@@ -106,6 +120,7 @@ class _BookDetailPageState extends State<BookDetailPage> {
   @override
   void dispose() {
     SyncService.changes.removeListener(_onDataChanged);
+    _activeSync?.cancel();
     _searchTimer?.cancel();
     _searchController.dispose();
     _loadRequest++;
@@ -115,6 +130,14 @@ class _BookDetailPageState extends State<BookDetailPage> {
 
   Future<void> _refreshFavorites(Set<String> keys) async {
     // Both callers validate the page/session immediately before this call.
+    if (_filter == ReadingFilter.favorites) {
+      _favoriteRevision++;
+      await _loadPage(
+        reset: true,
+        limit: _allItems.length < _pageSize ? _pageSize : _allItems.length,
+      );
+      return;
+    }
     final request = _loadRequest;
     final favoriteRevision = _favoriteRevision;
     try {
@@ -128,7 +151,11 @@ class _BookDetailPageState extends State<BookDetailPage> {
         if (row != null) updates.add((item, row['is_fav'] == 1));
       }
       final count = await db.countReadingItems(
-          bookId: widget.book.bookId, filter: ReadingFilter.favorites);
+        bookId: widget.book.bookId,
+        query: _searchQuery,
+        filter: ReadingFilter.favorites,
+        tag: _selectedTag,
+      );
       if (!mounted || !db.isActive || request != _loadRequest) return;
       if (favoriteRevision != _favoriteRevision) {
         await _refreshFavorites(keys);
@@ -259,6 +286,11 @@ class _BookDetailPageState extends State<BookDetailPage> {
           item.isFav = favorite;
         }
         if (wasFavorite != favorite) _favoriteCount += favorite ? 1 : -1;
+        if (_filter == ReadingFilter.favorites && !favorite) {
+          final beforeLen = _allItems.length;
+          _allItems.removeWhere((item) => _itemKey(item) == key);
+          if (_allItems.length < beforeLen) _totalCount--;
+        }
       });
       _publishingFavorite = true;
       try {
@@ -300,8 +332,15 @@ class _BookDetailPageState extends State<BookDetailPage> {
           .map((m) => NoteItem.fromRow(m, fallbackBookTitle: widget.book.title))
           .toList();
       await generateSummary(
-          context, widget.book.title, widget.book.author, notes,
-          database: db);
+        context,
+        widget.book.title,
+        widget.book.author,
+        notes,
+        database: db,
+        serviceFactory: widget.aiServiceFactory,
+        pickStyle: true,
+        stream: true,
+      );
     } catch (e) {
       if (mounted && _database.isActive) {
         ScaffoldMessenger.of(context)
@@ -430,8 +469,30 @@ class _BookDetailPageState extends State<BookDetailPage> {
   Future<void> _syncSingleBook() async {
     setState(() => _syncingBook = true);
     try {
-      final service = await (widget.syncServiceFactory?.call() ??
-          SyncService.connect());
+      late final SyncService service;
+      if (widget.syncServiceFactory != null) {
+        service = await widget.syncServiceFactory!();
+      } else {
+        final appConfig = context.read<AppConfigProvider>();
+        if (!appConfig.isLoggedIn && !await appConfig.verifyForSync()) {
+          if (mounted && _database.isActive) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(appConfig.loginError ?? '本地数据可浏览；同步需要联网验证'),
+            ));
+          }
+          return;
+        }
+        if (!mounted || !_database.isActive) return;
+        service = await SyncService.connect(
+          config: appConfig.config,
+          isCancelled: () => !mounted || !_database.isActive,
+        );
+      }
+      if (!mounted || !_database.isActive) {
+        service.cancel();
+        return;
+      }
+      _activeSync = service;
       final result = await service.retryBook(widget.book);
       if (mounted && _database.isActive) {
         final msg = result.succeeded
@@ -446,17 +507,27 @@ class _BookDetailPageState extends State<BookDetailPage> {
         );
       }
     } finally {
+      _activeSync = null;
       if (mounted) setState(() => _syncingBook = false);
     }
   }
 
   void _onSearchChanged(String value) {
-    _searchQuery = value;
+    setState(() => _searchQuery = value);
     _searchTimer?.cancel();
     _searchTimer = Timer(
       const Duration(milliseconds: 300),
       () => _loadPage(reset: true),
     );
+  }
+
+  List<NoteItem> get _displayedItems {
+    if (!_groupByChapter) return _allItems;
+    final groups = <String, List<NoteItem>>{};
+    for (final item in _allItems) {
+      groups.putIfAbsent(item.chapterTitle, () => <NoteItem>[]).add(item);
+    }
+    return [for (final list in groups.values) ...list];
   }
 
   @override
@@ -536,12 +607,15 @@ class _BookDetailPageState extends State<BookDetailPage> {
                 SliverPadding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   sliver: SliverList.builder(
-                    itemCount: _allItems.length,
-                    itemBuilder: (context, index) => _buildNoteItem(
-                      _allItems[index],
-                      previousChapter:
-                          index > 0 ? _allItems[index - 1].chapterTitle : null,
-                    ),
+                    itemCount: _displayedItems.length,
+                    itemBuilder: (context, index) {
+                      final items = _displayedItems;
+                      return _buildNoteItem(
+                        items[index],
+                        previousChapter:
+                            index > 0 ? items[index - 1].chapterTitle : null,
+                      );
+                    },
                   ),
                 ),
                 SliverPadding(
@@ -895,13 +969,18 @@ class _BookDetailPageState extends State<BookDetailPage> {
                   ),
                   visualDensity: VisualDensity.compact,
                   onPressed: () {
+                    final closing = _searching;
                     setState(() {
                       _searching = !_searching;
-                      if (!_searching && _searchQuery.isNotEmpty) {
+                      if (closing && _searchQuery.isNotEmpty) {
                         _searchController.clear();
-                        _onSearchChanged('');
+                        _searchQuery = '';
                       }
                     });
+                    if (closing) {
+                      _searchTimer?.cancel();
+                      _loadPage(reset: true);
+                    }
                   },
                 ),
                 IconButton(
@@ -1048,8 +1127,9 @@ class _BookDetailPageState extends State<BookDetailPage> {
                 ),
               ),
             ),
-            child: Text(
+            child: HighlightedText(
               bookmark.content,
+              query: _searchQuery,
               style:
                   TextStyle(fontSize: 13, height: 1.5, color: ReadAmberPalette.of(context).inkSoft),
               maxLines: expanded ? null : 3,

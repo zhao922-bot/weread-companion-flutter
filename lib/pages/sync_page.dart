@@ -20,6 +20,7 @@ class SyncPage extends StatefulWidget {
 class _SyncPageState extends State<SyncPage> {
   bool _syncing = false;
   bool _cancelled = false;
+  bool _incremental = false;
   final List<String> _logs = [];
   int _totalBooks = 0;
   int _syncedBooks = 0;
@@ -144,13 +145,14 @@ class _SyncPageState extends State<SyncPage> {
       final service = await _connect(operation, revision);
       if (service == null) return;
       _service = service;
-      _addLog('🚀 开始同步...');
+      _addLog(_incremental ? '🚀 开始快速同步（跳过进度未变书籍）...' : '🚀 开始全量同步...');
       _addLog('📚 正在同步书架...');
       final result = await service.syncAll(
+        incremental: _incremental,
         onBooks: (total) {
           if (!_isCurrent(operation, revision)) return;
           _totalBooks = total;
-          _addLog('✅ 书架同步完成，共 $total 本书');
+          _addLog('✅ 书架同步完成，待同步 $total 本书');
         },
         onProgress: (book, processed) {
           if (!_isCurrent(operation, revision)) return;
@@ -292,6 +294,38 @@ class _SyncPageState extends State<SyncPage> {
                     ],
                   ),
                   const SizedBox(height: 16),
+                ],
+                // 同步模式选择
+                if (!_syncing) ...[
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('全量同步（推荐）'),
+                        selected: !_incremental,
+                        onSelected: (_) => setState(() => _incremental = false),
+                      ),
+                      ChoiceChip(
+                        label: const Text('快速同步（仅变动书）'),
+                        selected: _incremental,
+                        onSelected: (_) => setState(() => _incremental = true),
+                      ),
+                    ],
+                  ),
+                  if (_incremental) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      '跳过书架进度未变化的已同步书籍；若仅新增划线未改进度，请使用全量同步',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: ReadAmberPalette.of(context).muted,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
                 ],
                 // 按钮
                 SizedBox(

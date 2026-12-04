@@ -204,28 +204,65 @@ class AIService {
           .map((chunk) => chunk.toList())
           .transform(utf8.decoder)
           .transform(const LineSplitter());
-      await for (final rawLine in lines) {
-        if (task.isCancelled) {
-          throw AICancelledException('AI 请求已取消', task.cancelError);
+      final done = Completer<void>();
+      late final StreamSubscription<String> sub;
+      void fail(Object error, [StackTrace? stack]) {
+        if (!done.isCompleted) {
+          done.completeError(error, stack);
         }
-        final line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        final payload = line.substring(5).trim();
-        if (payload == '[DONE]') break;
-        final decoded = jsonDecode(payload);
-        if (decoded is! Map || decoded['choices'] is! List) continue;
-        final choices = decoded['choices'] as List;
-        if (choices.isEmpty || choices.first is! Map) continue;
-        final choice = choices.first as Map;
-        if (choice['finish_reason'] == 'length') truncated = true;
-        final delta = choice['delta'];
-        if (delta is Map && delta['content'] is String) {
-          final piece = delta['content'] as String;
-          if (piece.isNotEmpty) {
-            buffer.write(piece);
-            onDelta(piece);
+      }
+      sub = lines.listen(
+        (rawLine) {
+          if (task.isCancelled) {
+            unawaited(sub.cancel());
+            fail(AICancelledException('AI 请求已取消', task.cancelError));
+            return;
           }
+          try {
+            final line = rawLine.trim();
+            if (!line.startsWith('data:')) return;
+            final payload = line.substring(5).trim();
+            if (payload.isEmpty) return;
+            if (payload == '[DONE]') {
+              unawaited(sub.cancel());
+              if (!done.isCompleted) done.complete();
+              return;
+            }
+            final decoded = jsonDecode(payload);
+            if (decoded is! Map || decoded['choices'] is! List) return;
+            final choices = decoded['choices'] as List;
+            if (choices.isEmpty || choices.first is! Map) return;
+            final choice = choices.first as Map;
+            if (choice['finish_reason'] == 'length') truncated = true;
+            final delta = choice['delta'];
+            if (delta is Map && delta['content'] is String) {
+              final piece = delta['content'] as String;
+              if (piece.isNotEmpty) {
+                buffer.write(piece);
+                onDelta(piece);
+              }
+            }
+          } catch (e, stack) {
+            unawaited(sub.cancel());
+            fail(e, stack);
+          }
+        },
+        onError: (Object error, StackTrace stack) => fail(error, stack),
+        onDone: () {
+          if (!done.isCompleted) done.complete();
+        },
+        cancelOnError: true,
+      );
+      unawaited(task.whenCancel.then((cancelError) {
+        if (!done.isCompleted) {
+          unawaited(sub.cancel());
+          fail(AICancelledException('AI 请求已取消', cancelError));
         }
+      }));
+      try {
+        await done.future;
+      } finally {
+        await sub.cancel();
       }
       if (truncated) {
         throw const AIServiceException('AI 响应未完成：达到输出长度限制，内容已截断，请重试');

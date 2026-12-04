@@ -6,6 +6,7 @@ import '../providers/notes_provider.dart';
 import '../services/ai_service.dart';
 import '../services/config.dart';
 import '../services/database.dart';
+import '../services/file_action_service.dart';
 import '../theme/readamber_theme.dart';
 import '../utils/date_format.dart';
 import '../widgets/account_session_guard.dart';
@@ -46,6 +47,7 @@ Future<void> generateSummary(
   AIService Function(AppConfig)? serviceFactory,
   SummaryStyle style = SummaryStyle.standard,
   bool stream = false,
+  bool pickStyle = false,
 }) async {
   final DatabaseService owner;
   try {
@@ -70,6 +72,12 @@ Future<void> generateSummary(
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(notes.isEmpty ? '暂无划线和笔记可摘要' : '请先在设置中配置 AI API')));
     return;
+  }
+  var chosenStyle = style;
+  if (pickStyle) {
+    final picked = await pickSummaryStyle(context);
+    if (picked == null || !context.mounted || !owner.isActive) return;
+    chosenStyle = picked;
   }
   // 持有具体路由，避免异步完成时误弹出其他页面；支持流式预览与手动取消。
   final navigator = Navigator.of(context, rootNavigator: true);
@@ -122,7 +130,7 @@ Future<void> generateSummary(
       title,
       author,
       notes,
-      style: style,
+      style: chosenStyle,
       cancelToken: cancelToken,
       onDelta: stream ? (chunk) => preview.value += chunk : null,
     );
@@ -133,6 +141,13 @@ Future<void> generateSummary(
     preview.dispose();
   }
   if (!context.mounted || !owner.isActive) return;
+  if (error is AICancelledException) {
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+      content: Text('已取消生成摘要'),
+      duration: Duration(seconds: 2),
+    ));
+    return;
+  }
   if (result == null || error != null) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text('AI 摘要生成或保存失败: ${error ?? '未返回摘要'}')));
@@ -142,10 +157,37 @@ Future<void> generateSummary(
       builder: (_) => AISummaryPage(summary: result!, database: owner)));
 }
 
+Future<bool> _confirmDeleteSummary(BuildContext context) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('删除历史摘要'),
+      content: const Text('确定删除这条 AI 摘要吗？删除后无法恢复。'),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(dialogContext, true),
+          child: const Text('删除'),
+        ),
+      ],
+    ),
+  );
+  return confirmed == true;
+}
+
 class AISummaryPage extends StatefulWidget {
   final AISummary summary;
   final DatabaseService? database;
-  const AISummaryPage({super.key, required this.summary, this.database});
+  final int? summaryId;
+  const AISummaryPage({
+    super.key,
+    required this.summary,
+    this.database,
+    this.summaryId,
+  });
 
   @override
   State<AISummaryPage> createState() => _AISummaryPageState();
@@ -154,7 +196,75 @@ class AISummaryPage extends StatefulWidget {
 class _AISummaryPageState extends State<AISummaryPage> {
   late final DatabaseService _database =
       widget.database ?? DatabaseService.instance;
+  bool _deleting = false;
   AISummary get summary => widget.summary;
+
+  String _formatMarkdown() {
+    final buf = StringBuffer()
+      ..writeln('# ${summary.title} · AI 摘要')
+      ..writeln()
+      ..writeln('> ${summary.coverage}')
+      ..writeln('> 生成于 ${ReadAmberDateFormat.formatMillis(summary.createdAt)}')
+      ..writeln()
+      ..writeln(summary.text);
+    if (summary.references.isNotEmpty) {
+      buf
+        ..writeln()
+        ..writeln('## 来源引用')
+        ..writeln();
+      for (final r in summary.references) {
+        final chapter = r.chapterTitle.isEmpty ? '未注明章节' : r.chapterTitle;
+        buf.writeln('- [${r.label}] 《${r.bookTitle}》 · $chapter · ${r.content}');
+      }
+    }
+    return buf.toString();
+  }
+
+  Future<void> _exportMarkdown() async {
+    final safe = summary.title
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]+'), '_')
+        .trim();
+    final name = '${safe.isEmpty ? 'readamber' : safe}_AI摘要.md';
+    try {
+      final path =
+          await FileActionService.saveMarkdownFile(name, _formatMarkdown());
+      if (path != null && mounted && _database.isActive) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text('摘要已保存到本地'),
+            action: SnackBarAction(
+              label: '打开文件夹',
+              onPressed: () => FileActionService.openContainingDirectory(path),
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted && _database.isActive) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存摘要失败: $e')));
+      }
+    }
+  }
+
+  Future<void> _delete() async {
+    final id = widget.summaryId!;
+    if (!await _confirmDeleteSummary(context) || !mounted || !_database.isActive) {
+      return;
+    }
+    setState(() => _deleting = true);
+    try {
+      await _database.deleteSummary(id);
+      if (mounted && _database.isActive) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted && _database.isActive) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('删除摘要失败: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
 
   Future<void> _copy() async {
     if (!mounted || !_database.isActive) return;
@@ -180,26 +290,38 @@ class _AISummaryPageState extends State<AISummaryPage> {
         builder: (_) => NotesPage(reference: reference, database: _database)));
   }
 
-  List<InlineSpan> _buildInlineSpans(BuildContext context, String text) {
+  List<InlineSpan> _buildInlineSpans(
+    BuildContext context,
+    String text, {
+    TextStyle? baseStyle,
+  }) {
     final palette = ReadAmberPalette.of(context);
     final spans = <InlineSpan>[];
     final tokenPattern = RegExp(r'(\*\*[^*]+\*\*|\[R\d+\])');
     var offset = 0;
     for (final match in tokenPattern.allMatches(text)) {
       if (match.start > offset) {
-        spans.add(TextSpan(text: text.substring(offset, match.start)));
+        spans.add(TextSpan(
+          text: text.substring(offset, match.start),
+          style: baseStyle,
+        ));
       }
       final token = match.group(0)!;
       if (token.startsWith('**')) {
-        spans.add(TextSpan(
-          text: token.substring(2, token.length - 2),
-          style: TextStyle(fontWeight: FontWeight.w600, color: palette.ink),
+        final boldStyle = (baseStyle ?? const TextStyle()).copyWith(
+          fontWeight: FontWeight.w600,
+          color: palette.ink,
+        );
+        spans.addAll(_buildInlineSpans(
+          context,
+          token.substring(2, token.length - 2),
+          baseStyle: boldStyle,
         ));
       } else {
         final label = token.substring(1, token.length - 1);
         final refs = summary.references.where((r) => r.label == label);
         spans.add(refs.isEmpty
-            ? TextSpan(text: '$token（引用不存在）')
+            ? TextSpan(text: '$token（引用不存在）', style: baseStyle)
             : WidgetSpan(
                 alignment: PlaceholderAlignment.middle,
                 child: Padding(
@@ -231,7 +353,7 @@ class _AISummaryPageState extends State<AISummaryPage> {
       offset = match.end;
     }
     if (offset < text.length) {
-      spans.add(TextSpan(text: text.substring(offset)));
+      spans.add(TextSpan(text: text.substring(offset), style: baseStyle));
     }
     return spans;
   }
@@ -297,10 +419,21 @@ class _AISummaryPageState extends State<AISummaryPage> {
       child: Scaffold(
         appBar: AppBar(title: Text('${summary.title} · AI 摘要'), actions: [
           IconButton(
+            tooltip: '保存为 Markdown',
+            icon: const Icon(Icons.save_alt_rounded),
+            onPressed: _exportMarkdown,
+          ),
+          IconButton(
             tooltip: '复制摘要',
             icon: const Icon(Icons.copy),
             onPressed: _copy,
           ),
+          if (widget.summaryId != null)
+            IconButton(
+              tooltip: '删除摘要',
+              icon: const Icon(Icons.delete_outline_rounded),
+              onPressed: _deleting ? null : _delete,
+            ),
         ]),
         body: ReadAmberContent(
           maxWidth: 960,
@@ -428,8 +561,12 @@ class _AISummaryHistoryPageState extends State<AISummaryHistoryPage> {
       final db = _database;
       final summary = await db.getSummary(id);
       if (!mounted || !db.isActive) return;
-      await Navigator.of(context).push(MaterialPageRoute(
-          builder: (_) => AISummaryPage(summary: summary, database: db)));
+      final deleted = await Navigator.of(context).push<bool>(MaterialPageRoute(
+          builder: (_) => AISummaryPage(
+              summary: summary, database: db, summaryId: id)));
+      if (deleted == true && mounted && db.isActive) {
+        setState(() => _items.removeWhere((row) => row['id'] == id));
+      }
     } catch (e) {
       if (mounted && _database.isActive) {
         ScaffoldMessenger.of(context)
@@ -437,6 +574,30 @@ class _AISummaryHistoryPageState extends State<AISummaryHistoryPage> {
       }
     } finally {
       _opening = false;
+    }
+  }
+
+  final Set<int> _deletingIds = {};
+
+  Future<void> _deleteItem(int id) async {
+    if (!await _confirmDeleteSummary(context) ||
+        !mounted ||
+        !_database.isActive) {
+      return;
+    }
+    setState(() => _deletingIds.add(id));
+    try {
+      await _database.deleteSummary(id);
+      if (mounted && _database.isActive) {
+        setState(() => _items.removeWhere((row) => row['id'] == id));
+      }
+    } catch (e) {
+      if (mounted && _database.isActive) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('删除摘要失败: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _deletingIds.remove(id));
     }
   }
 
@@ -468,11 +629,19 @@ class _AISummaryHistoryPageState extends State<AISummaryHistoryPage> {
                             : const SizedBox.shrink();
                       }
                       final row = _items[index];
+                      final id = row['id'] as int;
                       return ListTile(
                         title: Text(row['title'] as String),
                         subtitle: Text(
                             '${row['coverage']}\n${ReadAmberDateFormat.formatMillis(row['created_at'] as int)}'),
-                        onTap: () => _open(row['id'] as int),
+                        trailing: IconButton(
+                          tooltip: '删除摘要',
+                          icon: const Icon(Icons.delete_outline_rounded, size: 20),
+                          onPressed: _deletingIds.contains(id)
+                              ? null
+                              : () => _deleteItem(id),
+                        ),
+                        onTap: () => _open(id),
                       );
                     },
                   ),

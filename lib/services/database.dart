@@ -190,7 +190,7 @@ class DatabaseService {
 
     return await openDatabase(
       path,
-      version: 10,
+      version: 11,
       onCreate: (db, version) async {
         await _createTables(db);
       },
@@ -538,6 +538,34 @@ class DatabaseService {
         .where((s) => bookId == null || s.references.any((r) => r.bookId == bookId)).toList();
   }
 
+  Future<void> deleteSummary(int id) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      requireActive();
+      await txn.delete('summary_books', where: 'summary_id = ?', whereArgs: [id]);
+      await txn.delete('ai_summaries', where: 'id = ?', whereArgs: [id]);
+    });
+  }
+
+  Future<Set<String>> getSyncedBookIds() async {
+    final rows = await (await database).rawQuery(
+      "SELECT book_id FROM sync_cursors "
+      "WHERE source IN ('bookmark', 'note') "
+      'AND book_id NOT IN (SELECT book_id FROM sync_pending) '
+      'GROUP BY book_id '
+      'HAVING COUNT(DISTINCT source) >= 2',
+    );
+    return rows.map((r) => r['book_id'] as String).toSet();
+  }
+
+  Future<void> clearBookSyncPending(String bookId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      requireActive();
+      await txn.delete('sync_pending', where: 'book_id = ?', whereArgs: [bookId]);
+    });
+  }
+
   Future<Map<String, dynamic>?> getReadingItem(String id, String source, String bookId) async {
     final db = await database;
     final rows = await db.rawQuery('SELECT * FROM ($_readingItems) '
@@ -574,6 +602,18 @@ class DatabaseService {
         PRIMARY KEY (source, item_id)
       )
     ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS reading_insights (
+        key TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_pending (
+        book_id TEXT PRIMARY KEY
+      )
+    ''');
     for (final (table, source, id) in const [
       ('bookmarks', 'bookmark', 'bookmark_id'),
       ('notes', 'note', 'note_id'),
@@ -596,31 +636,130 @@ class DatabaseService {
       'readingTags': await txn.query('reading_tags',
           columns: ['source', 'item_id', 'book_id', 'tag']),
       'readingReviews': await txn.query('reading_reviews'),
+      'readingInsights': await txn.query('reading_insights'),
     });
   }
 
-  Future<void> restoreReadingPreferences({
+  /// 单事务原子恢复完整备份：去重且保持摘要时间顺序、重建检索索引、过滤孤儿标签与回顾。
+  Future<int> restoreBackup({
+    required List<Map<String, dynamic>> books,
+    required List<Map<String, dynamic>> bookmarks,
+    required List<Map<String, dynamic>> notes,
+    required List<AISummary> summaries,
     required List<Map<String, dynamic>> cardBookTitles,
     required List<Map<String, dynamic>> readingTags,
     required List<Map<String, dynamic>> readingReviews,
+    required List<Map<String, dynamic>> readingInsights,
   }) async {
     final db = await database;
-    await db.transaction((txn) async {
+    final bookmarkRows = <String, Map<String, dynamic>>{
+      for (final row in bookmarks) row['bookmark_id'] as String: row,
+    };
+    final noteRows = <String, Map<String, dynamic>>{
+      for (final row in notes) row['note_id'] as String: row,
+    };
+    final bookmarkTexts = bookmarkRows.values
+        .map((row) => _indexText(row, 'mark_text'))
+        .toList();
+    final noteTexts = noteRows.values
+        .map((row) => _indexText(row, 'content'))
+        .toList();
+    final bookmarkTerms = bookmarkTexts.isEmpty
+        ? <List<String>>[]
+        : await compute(_generateTrigrams, bookmarkTexts);
+    final noteTerms = noteTexts.isEmpty
+        ? <List<String>>[]
+        : await compute(_generateTrigrams, noteTexts);
+
+    return db.transaction((txn) async {
       requireActive();
       final batch = txn.batch();
+      for (final row in books) {
+        batch.insert('books', row, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      var i = 0;
+      for (final entry in bookmarkRows.entries) {
+        batch.insert('bookmarks', entry.value,
+            conflictAlgorithm: ConflictAlgorithm.replace);
+        batch.delete('item_trigrams',
+            where: "source = 'bookmark' AND id = ?", whereArgs: [entry.key]);
+        for (final term in bookmarkTerms[i++]) {
+          batch.insert('item_trigrams',
+              {'term': term, 'source': 'bookmark', 'id': entry.key});
+        }
+      }
+      i = 0;
+      for (final entry in noteRows.entries) {
+        batch.insert('notes', entry.value,
+            conflictAlgorithm: ConflictAlgorithm.replace);
+        batch.delete('item_trigrams',
+            where: "source = 'note' AND id = ?", whereArgs: [entry.key]);
+        for (final term in noteTerms[i++]) {
+          batch.insert('item_trigrams',
+              {'term': term, 'source': 'note', 'id': entry.key});
+        }
+      }
       for (final row in cardBookTitles) {
         batch.insert('card_book_titles', row,
             conflictAlgorithm: ConflictAlgorithm.replace);
       }
-      for (final row in readingTags) {
-        batch.insert('reading_tags', {...row, 'encoded_tag': jsonEncode(row['tag'] as String)},
-            conflictAlgorithm: ConflictAlgorithm.replace);
-      }
-      for (final row in readingReviews) {
-        batch.insert('reading_reviews', row,
+      for (final row in readingInsights) {
+        batch.insert('reading_insights', row,
             conflictAlgorithm: ConflictAlgorithm.replace);
       }
       await batch.commit(noResult: true);
+
+      // 仅插入对应阅读条目存在的标签与回顾，防止孤儿记录污染统计。
+      final prefBatch = txn.batch();
+      for (final row in readingTags) {
+        final tag = row['tag'] as String;
+        prefBatch.rawInsert(
+          'INSERT OR REPLACE INTO reading_tags '
+          '(source, item_id, book_id, tag, encoded_tag) '
+          'SELECT source, id, book_id, ?, ? FROM ($_readingItems) '
+          'WHERE source = ? AND id = ? AND book_id = ?',
+          [tag, jsonEncode(tag), row['source'], row['item_id'], row['book_id']],
+        );
+      }
+      for (final row in readingReviews) {
+        prefBatch.rawInsert(
+          'INSERT OR REPLACE INTO reading_reviews '
+          '(source, item_id, book_id, reviewed_at) '
+          'SELECT source, id, book_id, ? FROM ($_readingItems) '
+          'WHERE source = ? AND id = ? AND book_id = ?',
+          [
+            row['reviewed_at'],
+            row['source'],
+            row['item_id'],
+            row['book_id'],
+          ],
+        );
+      }
+      await prefBatch.commit(noResult: true);
+
+      // 按创建时间升序恢复并按完整 payload 去重，保证历史顺序且重复恢复不翻倍。
+      final existingPayloads = (await txn.query('ai_summaries',
+              columns: ['payload']))
+          .map((row) => row['payload'] as String)
+          .toSet();
+      final orderedSummaries = List<AISummary>.of(summaries)
+        ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+      var insertedSummaries = 0;
+      for (final summary in orderedSummaries) {
+        final payload = jsonEncode(summary.toJson());
+        if (!existingPayloads.add(payload)) continue;
+        final id = await txn.insert('ai_summaries', {
+          'payload': payload,
+          'title': summary.title,
+          'coverage': summary.coverage,
+          'created_at': summary.createdAt,
+        });
+        for (final book in summary.references.map((r) => r.bookId).toSet()) {
+          await txn.insert('summary_books', {'summary_id': id, 'book_id': book});
+        }
+        insertedSummaries++;
+      }
+      return insertedSummaries;
     });
   }
 
@@ -639,6 +778,30 @@ class DatabaseService {
       await db.insert('card_book_titles', {'book_id': bookId, 'title': title},
           conflictAlgorithm: ConflictAlgorithm.replace);
     }
+  }
+
+  Future<({String content, int updatedAt})?> getReadingInsight() async {
+    final rows = await (await database).query(
+      'reading_insights',
+      where: 'key = ?',
+      whereArgs: ['latest'],
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    return (
+      content: row['content'] as String,
+      updatedAt: row['updated_at'] as int,
+    );
+  }
+
+  Future<void> saveReadingInsight(String content, int updatedAt) async {
+    final db = await database;
+    requireActive();
+    await db.insert(
+      'reading_insights',
+      {'key': 'latest', 'content': content, 'updated_at': updatedAt},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   Future<void> insertBook(Map<String, dynamic> book) async {
@@ -693,9 +856,13 @@ class DatabaseService {
         final previous = existing[entry.key];
         if (previous == null) {
           added.add(Book.fromJson(row));
+          batch.insert('sync_pending', {'book_id': entry.key},
+              conflictAlgorithm: ConflictAlgorithm.ignore);
         } else if (row.entries.any((field) =>
             field.key != 'updated_at' && previous[field.key] != field.value)) {
           updated.add(Book.fromJson(row));
+          batch.insert('sync_pending', {'book_id': entry.key},
+              conflictAlgorithm: ConflictAlgorithm.ignore);
         }
         batch.insert('books', row, conflictAlgorithm: ConflictAlgorithm.replace);
       }
@@ -721,7 +888,9 @@ class DatabaseService {
         'bookmarks',
         'notes',
         'sync_cursors',
+        'sync_pending',
         'chapters',
+        'card_book_titles',
       ]) {
         await txn.rawDelete(
           'DELETE FROM $table WHERE book_id IN ($placeholders)',
@@ -915,6 +1084,60 @@ class DatabaseService {
     return rows.map((row) => row['tag'] as String).toList();
   }
 
+  Future<List<({String tag, int count})>> getReadingTagCounts({int? limit}) async =>
+      _readingTagCounts(await database, limit: limit);
+
+  Future<List<({String tag, int count})>> _readingTagCounts(
+      DatabaseExecutor db, {int? limit}) async {
+    final rows = await db.rawQuery(
+      'SELECT tag, COUNT(*) AS total FROM reading_tags '
+      'GROUP BY tag ORDER BY total DESC, tag COLLATE NOCASE ASC'
+      '${limit == null ? '' : ' LIMIT ?'}',
+      [if (limit != null) limit],
+    );
+    return rows
+        .map((row) => (tag: row['tag'] as String, count: row['total'] as int))
+        .toList();
+  }
+
+  Future<int> renameReadingTag(String oldTag, String newTag) async {
+    final trimmed = newTag.trim();
+    if (trimmed.isEmpty || trimmed == oldTag) return 0;
+    final db = await database;
+    return db.transaction((txn) async {
+      requireActive();
+      final rows = await txn.query('reading_tags',
+          where: 'tag = ?', whereArgs: [oldTag]);
+      if (rows.isEmpty) return 0;
+      final batch = txn.batch();
+      batch.delete('reading_tags', where: 'tag = ?', whereArgs: [oldTag]);
+      final encoded = jsonEncode(trimmed);
+      for (final row in rows) {
+        batch.insert(
+          'reading_tags',
+          {
+            'source': row['source'],
+            'item_id': row['item_id'],
+            'book_id': row['book_id'],
+            'tag': trimmed,
+            'encoded_tag': encoded,
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+      await batch.commit(noResult: true);
+      return rows.length;
+    });
+  }
+
+  Future<int> deleteReadingTag(String tag) async {
+    final db = await database;
+    return db.transaction((txn) async {
+      requireActive();
+      return txn.delete('reading_tags', where: 'tag = ?', whereArgs: [tag]);
+    });
+  }
+
   Future<void> setReadingTags(NoteItem note, Iterable<String> tags) async {
     final normalized = tags.map((tag) => tag.trim()).where((tag) => tag.isNotEmpty).toSet();
     final source = note.source.name;
@@ -943,7 +1166,13 @@ class DatabaseService {
   }) async {
     final db = await database;
     return db.rawQuery(
-      'SELECT reading_items.* FROM ($_readingItems) AS reading_items '
+      'SELECT reading_items.*, '
+      '(SELECT \'[\' || group_concat(t.encoded_tag) || \']\' '
+      'FROM reading_tags AS t '
+      'WHERE t.source = reading_items.source '
+      'AND t.item_id = reading_items.id '
+      'AND t.book_id = reading_items.book_id) AS tags '
+      'FROM ($_readingItems) AS reading_items '
       'LEFT JOIN reading_reviews AS r ON r.source = reading_items.source '
       'AND r.item_id = reading_items.id AND r.book_id = reading_items.book_id '
       'WHERE trim(content, $_summaryWhitespace) <> ? '
@@ -952,6 +1181,15 @@ class DatabaseService {
       'reading_items.source DESC, id DESC LIMIT ? OFFSET ?',
       ['', dayStart, limit, offset],
     );
+  }
+
+  Future<int> countDailyReviewedItems(int dayStart) async {
+    final db = await database;
+    return Sqflite.firstIntValue(await db.rawQuery(
+          'SELECT COUNT(*) FROM reading_reviews WHERE reviewed_at >= ?',
+          [dayStart],
+        )) ??
+        0;
   }
 
   Future<void> markReadingItemReviewed(NoteItem item, int timestamp) async {
@@ -1091,7 +1329,8 @@ class DatabaseService {
     return db.transaction((txn) async {
       final stats = await _readingStats(txn);
       final top = await txn.rawQuery('''
-        SELECT COALESCE(NULLIF(b.title, ''), NULLIF(MAX(m.book_title), ''), '未知书籍') AS title,
+        SELECT m.book_id,
+          COALESCE(NULLIF(b.title, ''), NULLIF(MAX(m.book_title), ''), '未知书籍') AS title,
           COUNT(*) AS total FROM bookmarks m LEFT JOIN books b ON b.book_id = m.book_id
         GROUP BY m.book_id ORDER BY total DESC, m.book_id ASC LIMIT 5
       ''');
@@ -1104,7 +1343,25 @@ class DatabaseService {
       ''', [for (var i = 0; i < 2; i++) ...[
         DateTime(time.year, time.month - 5).millisecondsSinceEpoch ~/ 1000,
         time.millisecondsSinceEpoch ~/ 1000]]);
-      return {...stats, 'top': top, 'monthly': monthly};
+      final tagCounts = await _readingTagCounts(txn, limit: 12);
+      final insightRows = await txn.query(
+        'reading_insights',
+        where: 'key = ?',
+        whereArgs: ['latest'],
+      );
+      final insight = insightRows.isEmpty
+          ? null
+          : (
+              content: insightRows.single['content'] as String,
+              updatedAt: insightRows.single['updated_at'] as int,
+            );
+      return {
+        ...stats,
+        'top': top,
+        'monthly': monthly,
+        'tags': tagCounts,
+        'insight': insight,
+      };
     });
   }
 

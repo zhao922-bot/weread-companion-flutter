@@ -425,11 +425,11 @@ class AppConfigProvider extends ChangeNotifier {
     final previousBaseUrl = config.baseUrl;
     final previousModelName = config.modelName;
     try {
-      if (apiKey != null) config.apiKey = apiKey;
+      if (apiKey != null) config.apiKey = apiKey.trim();
       if (baseUrl != null) {
         config.baseUrl = baseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
       }
-      if (modelName != null) config.modelName = modelName;
+      if (modelName != null) config.modelName = modelName.trim();
       await config.saveAiConfig();
     } catch (_) {
       config.apiKey = previousApiKey;

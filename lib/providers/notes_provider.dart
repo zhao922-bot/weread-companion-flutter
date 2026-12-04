@@ -12,12 +12,18 @@ class NotesProvider extends ChangeNotifier {
 
   void _onSyncChanged() {
     if (SyncService.changes.value?.isActive != true || _publishingFavorite) return;
+    final event = SyncService.changes;
+    if (event.deletedTag != null && _selectedTag == event.deletedTag) {
+      _selectedTag = null;
+    } else if (event.renamedFromTag != null &&
+        _selectedTag == event.renamedFromTag) {
+      _selectedTag = event.renamedToTag;
+    }
     if (!_active) {
       _refreshPending = true;
       _statsDirty = true;
       return;
     }
-    final event = SyncService.changes;
     if (event.kind == SyncChangeKind.bookshelf ||
         (_filter == ReadingFilter.notes && event.sources.isNotEmpty && !event.sources.contains('note'))) {
       _dataVersion = event.dataVersion;
@@ -31,7 +37,16 @@ class NotesProvider extends ChangeNotifier {
     final version = SyncService.changes.dataVersion;
     if (version != _dataVersion) {
       _dataVersion = version;
-      loadNotes();
+      _statsDirty = true;
+      if (event.kind == SyncChangeKind.items) {
+        _loadPage(
+          reset: true,
+          preserve: true,
+          limit: _notes.length < pageSize ? pageSize : _notes.length,
+        );
+      } else {
+        loadNotes();
+      }
     } else {
       _loadPage(reset: true, preserve: true,
         limit: _notes.length < pageSize ? pageSize : _notes.length);
@@ -330,6 +345,19 @@ class NotesProvider extends ChangeNotifier {
     final revision = _sessionRevision;
     await db.setReadingTags(note, tags);
     if (!db.isActive || _disposed || revision != _sessionRevision) return;
+    _publishingFavorite = true;
+    try {
+      SyncService.changes.publish(
+        db,
+        kind: SyncChangeKind.items,
+        bookIds: {note.bookId},
+        itemIds: {'${note.source.name}:${note.id}'},
+        sources: {note.source.name},
+      );
+    } finally {
+      _publishingFavorite = false;
+    }
+    _dataVersion = SyncService.changes.dataVersion;
     await _loadPage(reset: true, preserve: true,
         limit: _notes.length < pageSize ? pageSize : _notes.length);
   }

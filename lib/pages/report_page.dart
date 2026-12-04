@@ -1,15 +1,27 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:weread_companion/theme/readamber_theme.dart';
 import 'package:fl_chart/fl_chart.dart';
+import '../models/book.dart';
 import '../services/ai_service.dart';
 import '../services/config.dart';
 import '../services/database.dart';
 import '../services/sync_service.dart';
+import '../utils/date_format.dart';
+import 'book_detail_page.dart';
 
 class ReportPage extends StatefulWidget {
   final bool isActive;
   final AIService Function(AppConfig)? aiServiceFactory;
-  const ReportPage({super.key, this.isActive = true, this.aiServiceFactory});
+  final ValueChanged<String>? onSelectTag;
+  final ValueListenable<int>? refreshSignal;
+  const ReportPage({
+    super.key,
+    this.isActive = true,
+    this.aiServiceFactory,
+    this.onSelectTag,
+    this.refreshSignal,
+  });
 
   @override
   State<ReportPage> createState() => _ReportPageState();
@@ -21,8 +33,9 @@ class _ReportPageState extends State<ReportPage> {
   int _readingBooks = 0;
   int _unreadBooks = 0;
   int _totalNotes = 0;
-  List<MapEntry<String, int>> _topHighlights = [];
+  List<({String bookId, String title, int total})> _topHighlights = [];
   List<MapEntry<DateTime, int>> _monthlyActivity = [];
+  List<({String tag, int count})> _tagCounts = [];
   int _dataVersion = SyncService.changes.dataVersion;
   int _loadRequest = 0;
   bool _loading = true;
@@ -30,10 +43,15 @@ class _ReportPageState extends State<ReportPage> {
   bool _refreshPending = false;
   bool _analyzing = false;
   String? _aiInsight;
+  int? _aiInsightUpdatedAt;
 
   @override
   void didUpdateWidget(covariant ReportPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.refreshSignal != widget.refreshSignal) {
+      oldWidget.refreshSignal?.removeListener(_onRefreshShortcut);
+      widget.refreshSignal?.addListener(_onRefreshShortcut);
+    }
     if (!widget.isActive && oldWidget.isActive && _loading) {
       _loadRequest++;
       _refreshPending = true;
@@ -45,7 +63,13 @@ class _ReportPageState extends State<ReportPage> {
   @override
   void initState() {
     super.initState();
+    widget.refreshSignal?.addListener(_onRefreshShortcut);
     SyncService.changes.addListener(_onSyncChanged);
+    _loadStats();
+  }
+
+  void _onRefreshShortcut() {
+    if (!mounted || !widget.isActive) return;
     _loadStats();
   }
 
@@ -60,6 +84,7 @@ class _ReportPageState extends State<ReportPage> {
 
   @override
   void dispose() {
+    widget.refreshSignal?.removeListener(_onRefreshShortcut);
     SyncService.changes.removeListener(_onSyncChanged);
     _loadRequest++;
     super.dispose();
@@ -83,6 +108,8 @@ class _ReportPageState extends State<ReportPage> {
       final now = DateTime.now();
       final stats = await db.getReportStats(now: now);
       if (!isCurrent()) return;
+      final savedInsight =
+          stats['insight'] as ({String content, int updatedAt})?;
       final months = <DateTime, int>{
         for (int i = 5; i >= 0; i--) DateTime(now.year, now.month - i): 0,
       };
@@ -99,9 +126,16 @@ class _ReportPageState extends State<ReportPage> {
         _totalNotes =
             (stats['totalBookmarks'] as int) + (stats['totalNotes'] as int);
         _topHighlights = (stats['top'] as List<Map<String, dynamic>>)
-            .map((r) => MapEntry(r['title'] as String, r['total'] as int))
+            .map((r) => (
+                  bookId: r['book_id'] as String,
+                  title: r['title'] as String,
+                  total: r['total'] as int,
+                ))
             .toList();
         _monthlyActivity = months.entries.toList();
+        _tagCounts = (stats['tags'] as List<({String tag, int count})>);
+        _aiInsight = savedInsight?.content;
+        _aiInsightUpdatedAt = savedInsight?.updatedAt;
       });
     } catch (e) {
       if (!mounted || request != _loadRequest) return;
@@ -120,7 +154,7 @@ class _ReportPageState extends State<ReportPage> {
       final service =
           widget.aiServiceFactory?.call(config) ?? AIService(config: config);
       if (!service.isConfigured) {
-        if (mounted) {
+        if (mounted && widget.isActive) {
           ScaffoldMessenger.of(context)
               .showSnackBar(const SnackBar(content: Text('请先在设置中配置 AI API')));
         }
@@ -132,22 +166,41 @@ class _ReportPageState extends State<ReportPage> {
           .where((t) => t.isNotEmpty)
           .toList();
       if (titles.isEmpty) {
-        if (mounted) {
+        if (mounted && widget.isActive) {
           ScaffoldMessenger.of(context)
               .showSnackBar(const SnackBar(content: Text('暂无书籍可供分析')));
         }
         return;
       }
       final insight = await service.analyzeReading(titles, _totalNotes);
-      if (mounted && db.isActive) setState(() => _aiInsight = insight);
+      final updatedAt = DateTime.now().millisecondsSinceEpoch;
+      if (db.isActive) await db.saveReadingInsight(insight, updatedAt);
+      if (mounted && db.isActive) {
+        setState(() {
+          _aiInsight = insight;
+          _aiInsightUpdatedAt = updatedAt;
+        });
+      }
     } catch (e) {
-      if (mounted) {
+      if (mounted && widget.isActive) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('阅读洞察生成失败: $e')));
       }
     } finally {
       if (mounted) setState(() => _analyzing = false);
     }
+  }
+
+  Future<void> _openBook(String bookId, String fallbackTitle) async {
+    final db = DatabaseService.instance;
+    final row = await db.getBook(bookId);
+    if (!mounted || !db.isActive) return;
+    final book = row != null
+        ? Book.fromJson(row)
+        : Book(bookId: bookId, title: fallbackTitle);
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => BookDetailPage(book: book, database: db)),
+    );
   }
 
   @override
@@ -227,6 +280,10 @@ class _ReportPageState extends State<ReportPage> {
                   if (_topHighlights.isNotEmpty) ...[
                     const SizedBox(height: 16),
                     _buildTopHighlights(cs.primary),
+                  ],
+                  if (_tagCounts.isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    _buildTagStats(context),
                   ],
                   const SizedBox(height: 16),
                   _buildAiInsightCard(context),
@@ -341,7 +398,7 @@ class _ReportPageState extends State<ReportPage> {
                           TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                 ),
                 TextButton.icon(
-                  onPressed: _analyzing ? null : _generateAiInsight,
+                  onPressed: (_analyzing || _loading) ? null : _generateAiInsight,
                   icon: _analyzing
                       ? const SizedBox(
                           width: 14,
@@ -362,6 +419,13 @@ class _ReportPageState extends State<ReportPage> {
                 color: _aiInsight == null ? palette.muted : palette.inkSoft,
               ),
             ),
+            if (_aiInsightUpdatedAt != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                '更新于 ${ReadAmberDateFormat.formatMillis(_aiInsightUpdatedAt!)}',
+                style: TextStyle(fontSize: 11, color: palette.muted),
+              ),
+            ],
           ],
         ),
       ),
@@ -485,39 +549,84 @@ class _ReportPageState extends State<ReportPage> {
             const Text('划线最多的书 Top5',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
             const SizedBox(height: 4),
-            Text('按本地已同步划线数量排序',
+            Text('按本地已同步划线数量排序 · 点击书籍直达详情',
                 style: TextStyle(
                     fontSize: 12, color: ReadAmberPalette.of(context).muted)),
             for (final entry in _topHighlights.asMap().entries) ...[
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Text('${entry.key + 1}',
-                      style:
-                          TextStyle(fontWeight: FontWeight.bold, color: color)),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(entry.value.key,
-                        maxLines: 2, overflow: TextOverflow.ellipsis),
+              const SizedBox(height: 12),
+              InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => _openBook(entry.value.bookId, entry.value.title),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    children: [
+                      Row(
+                        children: [
+                          Text('${entry.key + 1}',
+                              style: TextStyle(
+                                  fontWeight: FontWeight.bold, color: color)),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(entry.value.title,
+                                maxLines: 2, overflow: TextOverflow.ellipsis),
+                          ),
+                          const SizedBox(width: 12),
+                          Text('${entry.value.total} 条',
+                              style: TextStyle(
+                                  fontSize: 12,
+                                  color: ReadAmberPalette.of(context).muted)),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: LinearProgressIndicator(
+                          value: entry.value.total / _topHighlights.first.total,
+                          minHeight: 6,
+                          color: color,
+                          backgroundColor: color.withValues(alpha: 0.1),
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 12),
-                  Text('${entry.value.value} 条',
-                      style: TextStyle(
-                          fontSize: 12,
-                          color: ReadAmberPalette.of(context).muted)),
-                ],
-              ),
-              const SizedBox(height: 8),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: entry.value.value / _topHighlights.first.value,
-                  minHeight: 6,
-                  color: color,
-                  backgroundColor: color.withValues(alpha: 0.1),
                 ),
               ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTagStats(BuildContext context) {
+    final palette = ReadAmberPalette.of(context);
+    return Card(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('标签分布',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 4),
+            Text('按标注条目数排序 · 点击标签查看对应笔记',
+                style: TextStyle(fontSize: 12, color: palette.muted)),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final item in _tagCounts)
+                  ActionChip(
+                    label: Text('#${item.tag} (${item.count})'),
+                    onPressed: widget.onSelectTag == null
+                        ? null
+                        : () => widget.onSelectTag!(item.tag),
+                  ),
+              ],
+            ),
           ],
         ),
       ),

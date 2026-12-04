@@ -45,9 +45,10 @@ class SyncResult {
   final int totalBooks;
   final bool cancelled;
   final BookshelfSyncResult? bookshelf;
+  final int skippedCount;
 
   SyncResult(List<BookSyncResult> books, this.totalBooks,
-      {this.cancelled = false, this.bookshelf})
+      {this.cancelled = false, this.bookshelf, this.skippedCount = 0})
       : books = List.unmodifiable(books);
 
   List<BookSyncResult> get failures => books.where((b) => !b.succeeded).toList();
@@ -55,12 +56,14 @@ class SyncResult {
   int get failureCount => failures.length;
   int get bookmarks => books.fold(0, (sum, b) => sum + b.bookmarks);
   int get notes => books.fold(0, (sum, b) => sum + b.notes);
-  String get summary => '${cancelled ? '同步已取消' : '同步结束'}：成功 $successCount 本 / 失败 $failureCount 本'
-      '，$bookmarks 条划线，$notes 条笔记';
+  String get summary {
+    final skipped = skippedCount > 0 ? '（跳过 $skippedCount 本未变更）' : '';
+    return '${cancelled ? '同步已取消' : '同步结束'}：成功 $successCount 本 / 失败 $failureCount 本$skipped，$bookmarks 条划线，$notes 条笔记';
+  }
 
   SyncResult replace(BookSyncResult retried) => SyncResult(
       books.map((b) => b.book.bookId == retried.book.bookId ? retried : b).toList(),
-      totalBooks, cancelled: cancelled, bookshelf: bookshelf);
+      totalBooks, cancelled: cancelled, bookshelf: bookshelf, skippedCount: skippedCount);
 }
 
 typedef _SyncedBookshelf = ({List<Book> books, BookshelfSyncResult? result});
@@ -76,16 +79,23 @@ class SyncChanges extends ChangeNotifier {
   Set<String> itemIds = const {};
   Set<String> sources = const {};
   SyncChangeKind kind = SyncChangeKind.all;
+  String? renamedFromTag;
+  String? renamedToTag;
+  String? deletedTag;
 
   void publish(DatabaseService db, {bool favoritesOnly = false,
       SyncChangeKind kind = SyncChangeKind.all, Set<String> bookIds = const {},
-      Set<String> itemIds = const {}, Set<String> sources = const {}}) {
+      Set<String> itemIds = const {}, Set<String> sources = const {},
+      String? renamedFromTag, String? renamedToTag, String? deletedTag}) {
     value = db;
     this.favoritesOnly = favoritesOnly;
     this.kind = favoritesOnly ? SyncChangeKind.favorites : kind;
     this.bookIds = Set.unmodifiable(bookIds);
     this.itemIds = Set.unmodifiable(itemIds);
     this.sources = Set.unmodifiable(sources);
+    this.renamedFromTag = renamedFromTag;
+    this.renamedToTag = renamedToTag;
+    this.deletedTag = deletedTag;
     if (!favoritesOnly) dataVersion++;
     notifyListeners();
   }
@@ -129,6 +139,8 @@ class SyncService {
       SyncService.forApi(WeReadApi.instance, isCancelled: isCancelled);
   static final SyncChanges changes = SyncChanges();
   final Future<_SyncedBookshelf> Function() _loadBookshelf;
+  final Future<Set<String>> Function()? _loadSyncedBookIds;
+  final Future<void> Function(String bookId)? _onBookSynced;
   Future<List<Book>> loadBooks() async => (await _loadBookshelf()).books;
   final Future<int> Function(Book) loadBookmarks;
   final Future<int> Function(Book) loadNotes;
@@ -248,13 +260,17 @@ class SyncService {
 
   SyncService._({
     required Future<_SyncedBookshelf> Function() loadBookshelf,
+    Future<Set<String>> Function()? loadSyncedBookIds,
+    Future<void> Function(String bookId)? onBookSynced,
     required this.loadBookmarks,
     required this.loadNotes,
     required this.isCancelled,
     required this.onChanged,
     this.requestInterval = const Duration(milliseconds: 300),
     this.accountId,
-  }) : _loadBookshelf = loadBookshelf;
+  })  : _loadBookshelf = loadBookshelf,
+        _loadSyncedBookIds = loadSyncedBookIds,
+        _onBookSynced = onBookSynced;
 
   factory SyncService.forApi(WeReadApi api, {bool Function()? isCancelled}) {
     final db = api.db;
@@ -274,6 +290,12 @@ class SyncService {
     }
     service = SyncService._(
       accountId: db.accountId,
+      loadSyncedBookIds: db.getSyncedBookIds,
+      onBookSynced: (bookId) async {
+        if (db.isActive && !api.syncCancelled) {
+          await db.clearBookSyncPending(bookId);
+        }
+      },
       loadBookshelf: () async {
         checkCancelled();
         var complete = false;
@@ -422,6 +444,9 @@ class SyncService {
     }
     await Future.wait([first, notesTask()]);
     if (_isCancelled) errors.add('同步已取消');
+    if (errors.isEmpty && bookmarksSucceeded && notesSucceeded) {
+      await _onBookSynced?.call(book.bookId);
+    }
     return BookSyncResult(book, bookmarks, notes, errors,
         bookmarksSucceeded: bookmarksSucceeded, notesSucceeded: notesSucceeded);
   }
@@ -429,20 +454,34 @@ class SyncService {
   Future<SyncResult> syncAll({
     void Function(int total)? onBooks,
     void Function(BookSyncResult result, int processed)? onProgress,
+    bool incremental = false,
   }) => _run(() async {
     try {
-      return await _exclusive(() => _syncAll(onBooks: onBooks, onProgress: onProgress));
+      return await _exclusive(() => _syncAll(
+          onBooks: onBooks, onProgress: onProgress, incremental: incremental));
     } on SyncCancelledException {
       return SyncResult([], 0, cancelled: true);
     }
   });
 
-  Future<SyncResult> _syncAll({void Function(int total)? onBooks,
-    void Function(BookSyncResult result, int processed)? onProgress}) async {
+  Future<SyncResult> _syncAll({
+    void Function(int total)? onBooks,
+    void Function(BookSyncResult result, int processed)? onProgress,
+    bool incremental = false,
+  }) async {
     if (_isCancelled) return SyncResult([], 0, cancelled: true);
     try {
       final shelf = await _request(_loadBookshelf);
-      final books = shelf.books;
+      var books = shelf.books;
+      var skippedCount = 0;
+      final loadSynced = _loadSyncedBookIds;
+      if (incremental && loadSynced != null) {
+        final syncedIds = await loadSynced();
+        final targets =
+            books.where((b) => !syncedIds.contains(b.bookId)).toList();
+        skippedCount = books.length - targets.length;
+        books = targets;
+      }
       onBooks?.call(books.length);
       final results = <BookSyncResult>[];
       var next = 0;
@@ -457,7 +496,9 @@ class SyncService {
       // Two books, each with two overlapping requests: at most four in flight.
       await Future.wait([worker(), worker()]);
       return SyncResult(results, books.length,
-          cancelled: _isCancelled, bookshelf: shelf.result);
+          cancelled: _isCancelled,
+          bookshelf: shelf.result,
+          skippedCount: skippedCount);
     } on SyncCancelledException {
       return SyncResult([], 0, cancelled: true);
     } finally {

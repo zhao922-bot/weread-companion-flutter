@@ -1,17 +1,24 @@
+import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:weread_companion/services/release_update_service.dart';
+import 'package:weread_companion/services/update_reminder_service.dart';
 import 'package:weread_companion/theme/readamber_theme.dart';
 
 import 'settings_section.dart';
 
 class AboutSettingsSection extends StatefulWidget {
   final ReleaseUpdateService? updateService;
+  final UpdateReminderController? updateReminder;
 
-  const AboutSettingsSection({super.key, this.updateService});
+  const AboutSettingsSection({
+    super.key,
+    this.updateService,
+    this.updateReminder,
+  });
 
   @override
   State<AboutSettingsSection> createState() => _AboutSettingsSectionState();
@@ -44,55 +51,76 @@ class _AboutSettingsSectionState extends State<AboutSettingsSection> {
   @override
   Widget build(BuildContext context) {
     final updateService = widget.updateService;
-    return Column(children: [
-      SettingsSection(title: '使用帮助', children: [
-        _help(Icons.qr_code_scanner_rounded, '登录账号',
-            '推荐在登录页直接微信扫码登录，也可展开高级选项粘贴浏览器 Cookie 登录'),
-        const Divider(height: 1, indent: 52),
-        _help(Icons.sync_rounded, '同步书架',
-            '在书架页下拉或点击刷新同步书架与笔记，同步后与微信读书书架保持一致并汇报变更明细'),
-        const Divider(height: 1, indent: 52),
-        _help(Icons.style_outlined, '标签、回顾与卡片',
-            '可为划线与笔记添加多标签、使用每日回顾复习，或在书籍详情与卡片页生成自定义书名的金句卡片'),
-        const Divider(height: 1, indent: 52),
-        _help(Icons.folder_copy_outlined, '导出与备份',
-            '笔记与书籍详情页按当前筛选导出 Markdown；设置中支持按书导出到 Obsidian 目录及本地 JSON 备份恢复'),
-      ]),
-      const SizedBox(height: 24),
-      SettingsSection(title: '关于', children: [
-        ListTile(
-          leading: ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: Image.asset(
-              'assets/branding/readamber-v1/readamber-icon-128.png',
-              width: 40,
-              height: 40,
-              semanticLabel: '阅珀应用图标',
+    final reminder = widget.updateReminder;
+    return ListenableBuilder(
+      listenable: Listenable.merge([if (reminder != null) reminder]),
+      builder: (context, _) {
+        final pendingUpdate = reminder?.availableUpdate;
+        return Column(children: [
+          SettingsSection(title: '使用帮助', children: [
+            _help(Icons.qr_code_scanner_rounded, '登录账号',
+                '推荐在登录页直接微信扫码登录，也可展开高级选项粘贴浏览器 Cookie 登录'),
+            const Divider(height: 1, indent: 52),
+            _help(Icons.sync_rounded, '同步书架',
+                '在书架页下拉或点击刷新同步书架与笔记，同步后与微信读书书架保持一致并汇报变更明细'),
+            const Divider(height: 1, indent: 52),
+            _help(Icons.style_outlined, '标签、回顾与卡片',
+                '可为划线与笔记添加多标签、使用每日回顾复习，或在书籍详情与卡片页生成自定义书名的金句卡片'),
+            const Divider(height: 1, indent: 52),
+            _help(Icons.folder_copy_outlined, '导出与备份',
+                '笔记与书籍详情页按当前筛选导出 Markdown；设置中支持按书导出到 Obsidian 目录及本地 JSON 备份恢复'),
+          ]),
+          const SizedBox(height: 24),
+          SettingsSection(title: '关于', children: [
+            ListTile(
+              leading: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Image.asset(
+                  'assets/branding/readamber-v1/readamber-icon-128.png',
+                  width: 40,
+                  height: 40,
+                  semanticLabel: '阅珀应用图标',
+                ),
+              ),
+              title: const Text('阅珀'),
+              subtitle: const Text('ReadAmber · 让读过的，留下来。'),
+              trailing: Text(_version ?? '读取版本中…'),
             ),
-          ),
-          title: const Text('阅珀'),
-          subtitle: const Text('ReadAmber · 让读过的，留下来。'),
-          trailing: Text(_version ?? '读取版本中…'),
-        ),
-        const Divider(height: 1, indent: 70),
-        ListTile(
-          leading: const Icon(Icons.info_outline_rounded),
-          title: const Text('检查更新'),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: () => showDialog<void>(
-            context: context,
-            builder: (_) => _UpdateDialog(updateService: updateService),
-          ),
-        ),
-      ]),
-    ]);
+            const Divider(height: 1, indent: 70),
+            ListTile(
+              leading: pendingUpdate == null
+                  ? const Icon(Icons.info_outline_rounded)
+                  : const Badge(child: Icon(Icons.system_update_alt_rounded)),
+              title: const Text('检查更新'),
+              subtitle: pendingUpdate == null
+                  ? null
+                  : Text('发现新版本 ${pendingUpdate.version}'),
+              trailing: pendingUpdate == null
+                  ? const Icon(Icons.chevron_right_rounded)
+                  : TextButton(
+                      onPressed: reminder!.ignoreCurrentUpdate,
+                      child: const Text('忽略此版本'),
+                    ),
+              onTap: () => showDialog<void>(
+                context: context,
+                builder: (_) => _UpdateDialog(
+                  updateService: updateService,
+                  updateReminder: reminder,
+                ),
+              ),
+            ),
+          ]),
+        ]);
+      },
+    );
   }
 }
 
 class _UpdateDialog extends StatefulWidget {
   final ReleaseUpdateService? updateService;
+  final UpdateReminderController? updateReminder;
 
-  const _UpdateDialog({this.updateService});
+  const _UpdateDialog({this.updateService, this.updateReminder});
 
   @override
   State<_UpdateDialog> createState() => _UpdateDialogState();
@@ -122,8 +150,12 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     final request = _request = CancelToken();
     final info = await PackageInfo.fromPlatform();
     if (request.isCancelled) return null;
-    return _service.check(info.version, defaultTargetPlatform,
+    final result = await _service.check(info.version, defaultTargetPlatform,
         cancelToken: request);
+    if (!request.isCancelled) {
+      unawaited(widget.updateReminder?.recordCheckResult(result));
+    }
+    return result;
   }
 
   Future<void> _open(Uri uri) async {

@@ -24,7 +24,10 @@ String _formatInlineTags(Object? raw) {
 
 String _formatEntryLine(Map<String, Object?> row) {
   final inlineTags = _formatInlineTags(row['tags']);
-  return '- ${row['source'] == 'bookmark' ? '📝' : '💭'} ${row['content'] ?? ''}$inlineTags\n';
+  final content = '${row['content'] ?? ''}'
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\n', '\n  ');
+  return '- ${row['source'] == 'bookmark' ? '📝' : '💭'} $content$inlineTags\n';
 }
 
 String _formatBatch(Map<String, dynamic> input) {
@@ -35,7 +38,9 @@ String _formatBatch(Map<String, dynamic> input) {
     if (row['book_position'] != book) {
       book = row['book_position'] as int;
       chapter = null;
-      out.write('\n\n## 📖 ${row['title']}\n\n');
+      final rawTitle = row['title'] as String?;
+      final title = (rawTitle == null || rawTitle.isEmpty) ? '未知书籍' : rawTitle;
+      out.write('\n\n## 📖 $title\n\n');
     }
     final ch = row['chapter_title'] as String? ?? '';
     if (ch.isNotEmpty && ch != chapter) {
@@ -162,7 +167,10 @@ class ExportService {
               (RegExp(r'^微信读书笔记_(?:[0-9]+|[0-9]{8}_[0-9]{6}_[a-f0-9]{32})\.md$')
                       .hasMatch(name) ||
                   RegExp(r'^weread_card_[0-9]+(?:(?:_[a-f0-9]{32})?_[0-9]+)?\.png$')
-                      .hasMatch(name))) {
+                      .hasMatch(name) ||
+                  RegExp(r'^readamber_backup_[0-9]{8}_[0-9]{6}\.json$')
+                      .hasMatch(name) ||
+                  name.startsWith('readamber_share_'))) {
             await clean(() => _deleteIfPresent(entry));
           }
         }
@@ -171,7 +179,12 @@ class ExportService {
     if (failure != null) Error.throwWithStackTrace(failure!, failureStack!);
   }
 
-  static String _escapeYaml(String value) => value.replaceAll('"', '\\"');
+  static String _escapeYaml(String value) => jsonEncode(value);
+
+  static final _windowsReservedName = RegExp(
+    r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)',
+    caseSensitive: false,
+  );
 
   static void _writeObsidianFrontmatter(
     ExportWriter sink,
@@ -185,14 +198,14 @@ class ExportService {
     sink.write('source: ReadAmber\n');
     sink.write('exported_at: "$formattedTime"\n');
     if (title != null) {
-      sink.write('title: "${_escapeYaml(title)}"\n');
-      sink.write('author: "${_escapeYaml(author)}"\n');
+      sink.write('title: ${_escapeYaml(title)}\n');
+      sink.write('author: ${_escapeYaml(author)}\n');
       sink.write('progress: $progress%\n');
     }
     final tags = <String>{'weread', 'reading-notes', ...extraTags};
     sink.write('tags:\n');
     for (final tag in tags) {
-      sink.write('  - "${_escapeYaml(tag)}"\n');
+      sink.write('  - ${_escapeYaml(tag)}\n');
     }
     sink.write('---\n\n');
   }
@@ -203,7 +216,8 @@ class ExportService {
         .trim()
         .replaceAll(RegExp(r'^\.+|\.+$'), '');
     if (cleaned.isEmpty) return 'book_$bookId';
-    return String.fromCharCodes(cleaned.runes.take(80));
+    final truncated = String.fromCharCodes(cleaned.runes.take(80));
+    return _windowsReservedName.hasMatch(truncated) ? '_$truncated' : truncated;
   }
 
   static Future<String> exportToMarkdown({
@@ -345,6 +359,9 @@ class ExportService {
     ReadingFilter filter = ReadingFilter.all,
     String? tag,
   }) async {
+    if (directoryPath.startsWith('content://')) {
+      throw UnsupportedError('当前平台目录路径不可直接写入，请使用「导出 Obsidian Markdown」分享保存');
+    }
     final db = DatabaseService.instance;
     final targetDir = Directory(directoryPath);
     Directory? staging;
@@ -409,9 +426,17 @@ class ExportService {
             final title =
                 rawTitle.trim().isNotEmpty ? rawTitle : 'book_$bookId';
             final baseName = _sanitizeFileName(title, bookId);
-            final lower = baseName.toLowerCase();
-            final fileName =
-                usedNames.add(lower) ? '$baseName.md' : '${baseName}_$bookId.md';
+            final safeBookId =
+                bookId.replaceAll(RegExp(r'[^0-9A-Za-z_-]+'), '_');
+            var candidate = baseName;
+            if (!usedNames.add(candidate.toLowerCase())) {
+              candidate = '${baseName}_$safeBookId';
+              var suffix = 2;
+              while (!usedNames.add(candidate.toLowerCase())) {
+                candidate = '${baseName}_${safeBookId}_${suffix++}';
+              }
+            }
+            final fileName = '$candidate.md';
             finalFilePath = p.join(targetDir.path, fileName);
             pendingFile = File(p.join(staging.path, 'book_$pos.md'));
             final writer = ExportWriter(pendingFile.openWrite(encoding: utf8));

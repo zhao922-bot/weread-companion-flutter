@@ -160,7 +160,7 @@ void main() {
     final font = OpenSourceFont.catalog.first;
     final dio = Dio()
       ..httpClientAdapter = _FontFakeAdapter((_) async {
-        final bytes = Uint8List.fromList([1, 2, 3, 4]);
+        final bytes = Uint8List.fromList([0, 1, 0, 0, 1, 2, 3, 4]);
         return ResponseBody.fromBytes(
           bytes,
           200,
