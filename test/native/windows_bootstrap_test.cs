@@ -43,11 +43,7 @@ internal static class WindowsBootstrapTest
 
     private static void CreateShortcut(string linkPath, string targetPath)
     {
-        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        dynamic shortcut = shell.CreateShortcut(linkPath);
-        shortcut.TargetPath = targetPath;
-        shortcut.WorkingDirectory = Path.GetDirectoryName(targetPath);
-        shortcut.Save();
+        WindowsShortcut.Create(linkPath, targetPath, Path.GetDirectoryName(targetPath), targetPath);
     }
 
     private static void Check(bool value, string message)
@@ -64,6 +60,7 @@ internal static class WindowsBootstrapTest
         throw new Exception("Expected deployment failure");
     }
 
+    [STAThread]
     private static int Main(string[] args)
     {
         try { return Run(args); }
@@ -192,6 +189,21 @@ internal static class WindowsBootstrapTest
         CreateShortcut(mainLink, app);
         CreateShortcut(legacyLink, app);
         CreateShortcut(unrelatedLink, otherApp);
+        Check(String.Equals(WindowsShortcut.ReadTargetPath(mainLink), app, StringComparison.OrdinalIgnoreCase),
+            "Unicode main shortcut target mismatch");
+
+        // Regression test: characters outside both CP1252 (en-US) and CP936 (zh-CN)
+        // must round-trip cleanly through IShellLinkW + IPersistFile.
+        string crossLocaleDir = Path.Combine(root, "unicode_\u9605\u73c0_\ud55c\uae00");
+        Directory.CreateDirectory(crossLocaleDir);
+        string crossLocaleExe = Path.Combine(crossLocaleDir, "weread_companion.exe");
+        File.WriteAllText(crossLocaleExe, "unicode-exe");
+        string crossLocaleLink = Path.Combine(shortcutsDir, "\u9605\u73c0_\ud55c\uae00_ReadAmber.lnk");
+        CreateShortcut(crossLocaleLink, crossLocaleExe);
+        Check(File.Exists(crossLocaleLink), "Cross-locale Unicode shortcut was not created");
+        Check(String.Equals(WindowsShortcut.ReadTargetPath(crossLocaleLink), crossLocaleExe,
+            StringComparison.OrdinalIgnoreCase), "Cross-locale Unicode shortcut target mismatch");
+        File.Delete(crossLocaleLink);
 
         string companyRoaming = Path.Combine(root, "roaming", "zhao922-bot");
         string roamingApp = Path.Combine(companyRoaming, "WeRead Companion");

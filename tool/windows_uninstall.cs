@@ -479,17 +479,13 @@ internal static class WindowsUninstaller
     {
         if (!Directory.Exists(shortcutsDir)) return;
         string[] names = new[] { AppDisplayName + ".lnk", "WeRead Companion.lnk" };
-        dynamic shell = null;
         foreach (string name in names)
         {
             string linkPath = Path.Combine(shortcutsDir, name);
             if (!File.Exists(linkPath)) continue;
             try
             {
-                if (shell == null)
-                    shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-                dynamic shortcut = shell.CreateShortcut(linkPath);
-                string shortcutTarget = (string)shortcut.TargetPath;
+                string shortcutTarget = WindowsShortcut.ReadTargetPath(linkPath);
                 if (String.Equals(shortcutTarget, appExe, StringComparison.OrdinalIgnoreCase))
                 {
                     File.Delete(linkPath);

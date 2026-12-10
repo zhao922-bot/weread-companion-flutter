@@ -31,7 +31,7 @@ if (!$scratch.StartsWith($buildRoot + [IO.Path]::DirectorySeparatorChar, [String
 New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
     $exe = Join-Path $scratch 'bootstrap-test.exe'
-    & $compiler /nologo /target:exe /platform:x64 /main:WindowsBootstrapTest "/out:$exe" /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:Microsoft.CSharp.dll (Join-Path $repoRoot 'tool/windows_bootstrap.cs') (Join-Path $repoRoot 'tool/windows_uninstall.cs') (Join-Path $repoRoot 'test/native/windows_bootstrap_test.cs')
+    & $compiler /nologo /target:exe /platform:x64 /main:WindowsBootstrapTest "/out:$exe" /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll (Join-Path $repoRoot 'tool/windows_shortcut.cs') (Join-Path $repoRoot 'tool/windows_bootstrap.cs') (Join-Path $repoRoot 'tool/windows_uninstall.cs') (Join-Path $repoRoot 'test/native/windows_bootstrap_test.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Installer tests did not compile' }
     & $exe $scratch
     if ($LASTEXITCODE -ne 0) { throw 'Installer tests failed' }

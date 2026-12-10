@@ -54,19 +54,18 @@ internal static class WindowsBootstrap
                 installedBytes = Deploy(input, target, uninstaller);
             }
             if (extractOnly) return 0;
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
             string shortcuts = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-            dynamic shortcut = shell.CreateShortcut(Path.Combine(shortcuts, AppDisplayName + ".lnk"));
-            shortcut.TargetPath = app;
-            shortcut.WorkingDirectory = target;
-            shortcut.IconLocation = app;
-            shortcut.Save();
+            WindowsShortcut.Create(
+                Path.Combine(shortcuts, AppDisplayName + ".lnk"),
+                app,
+                target,
+                app);
             // Remove only our legacy shortcut, after its replacement is saved.
             string legacyLink = Path.Combine(shortcuts, "WeRead Companion.lnk");
             if (File.Exists(legacyLink))
             {
-                dynamic legacyShortcut = shell.CreateShortcut(legacyLink);
-                if (String.Equals((string)legacyShortcut.TargetPath, app,
+                string legacyTarget = WindowsShortcut.ReadTargetPath(legacyLink);
+                if (String.Equals(legacyTarget, app,
                         StringComparison.OrdinalIgnoreCase)) File.Delete(legacyLink);
             }
             if (hasUninstaller)

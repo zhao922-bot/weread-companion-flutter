@@ -30,7 +30,7 @@ using System.Reflection;
 "@
 [IO.File]::WriteAllText($uninstallMeta, $uninstallAttrs)
 $uninstaller = Join-Path $payload 'uninstall.exe'
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$uninstaller" "/win32icon:$icon" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:Microsoft.CSharp.dll (Join-Path $repoRoot 'tool/windows_uninstall.cs') $uninstallMeta
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$uninstaller" "/win32icon:$icon" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll (Join-Path $repoRoot 'tool/windows_shortcut.cs') (Join-Path $repoRoot 'tool/windows_uninstall.cs') $uninstallMeta
 if ($LASTEXITCODE -ne 0) { throw 'Windows uninstaller compilation failed' }
 
 $metadata = Join-Path $payload 'AssemblyInfo.cs'
@@ -44,6 +44,6 @@ using System.Reflection;
 "@
 [IO.File]::WriteAllText($metadata, $attributes)
 $exe = Join-Path $output "readamber-v$Version-windows-x64-setup.exe"
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$exe" "/resource:$portable,application.zip" "/resource:$uninstaller,uninstall.exe" "/win32icon:$icon" /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Windows.Forms.dll /reference:Microsoft.CSharp.dll (Join-Path $repoRoot 'tool/windows_bootstrap.cs') $metadata
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$exe" "/resource:$portable,application.zip" "/resource:$uninstaller,uninstall.exe" "/win32icon:$icon" /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Windows.Forms.dll (Join-Path $repoRoot 'tool/windows_shortcut.cs') (Join-Path $repoRoot 'tool/windows_bootstrap.cs') $metadata
 if ($LASTEXITCODE -ne 0) { throw 'Windows bundle compilation failed' }
 Get-Item -LiteralPath $exe, $portable | Select-Object Name, Length
